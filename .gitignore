@@ -1,0 +1,5 @@
+# Sensitive / generated data
+battery_debug.txt
+battery_history.csv
+*.txt
+*.csv

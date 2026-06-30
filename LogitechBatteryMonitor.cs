@@ -1,0 +1,1715 @@
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Collections.Generic;
+
+namespace LogitechBatteryMonitor
+{
+    class Program : ApplicationContext
+    {
+        // 应用版本号。单一来源：关于框等处统一引用，发版时只改这一处。
+        const string APP_VERSION = "1.0.0";
+
+        // ==========================================
+        // --- Win32 P/Invoke 声明 ---
+        // ==========================================
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern void HidD_GetHidGuid(out Guid hidGuid);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, string enumerator, IntPtr hwndParent, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiEnumDeviceInterfaces(IntPtr deviceInfoSet, IntPtr deviceInfoData, ref Guid interfaceClassGuid, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
+
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr deviceInfoSet, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData, IntPtr deviceInterfaceDetailData, uint deviceInterfaceDetailDataSize, ref uint requiredSize, IntPtr deviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CancelIoEx(IntPtr hFile, IntPtr lpOverlapped);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_GetPreparsedData(IntPtr hidDeviceObject, out IntPtr preparsedData);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_FreePreparsedData(IntPtr preparsedData);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern int HidP_GetCaps(IntPtr preparsedData, ref HIDP_CAPS caps);
+
+        [DllImport("hid.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool HidD_GetProductString(IntPtr hidDeviceObject, [Out] System.Text.StringBuilder buffer, uint bufferLength);
+
+        // 用于释放 bmp.GetHicon() 创建的非托管 HICON 句柄。Icon.FromHandle 不拥有该句柄，
+        // 不手动销毁会导致每次刷新图标泄漏一个 GDI 句柄 (常驻程序累积可耗尽句柄)。
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool DestroyIcon(IntPtr hIcon);
+
+        const uint DIGCF_PRESENT = 0x00000002;
+        const uint DIGCF_DEVICEINTERFACE = 0x00000010;
+
+        const uint GENERIC_READ = 0x80000000;
+        const uint GENERIC_WRITE = 0x40000000;
+        const uint FILE_SHARE_READ = 0x00000001;
+        const uint FILE_SHARE_WRITE = 0x00000002;
+        const uint OPEN_EXISTING = 3;
+
+        // 通道测活超时 (ms)。用于 CheckProtocolVersion 对候选通道 {0xFF,1..6} 的探测。
+        // 取值权衡：设备活跃时响应是毫秒级，但无线鼠标休眠后首次唤醒回包可能要数百毫秒，
+        // 超时过短 (如 250) 会误杀刚唤醒的设备导致找不到；空槽位则会等满此超时才放弃。
+        // 800ms 是经验证能可靠覆盖唤醒延迟的值，可靠性优先于扫描速度。
+        const int PROBE_TIMEOUT_MS = 800;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SP_DEVICE_INTERFACE_DATA
+        {
+            public uint cbSize;
+            public Guid interfaceClassGuid;
+            public uint flags;
+            public IntPtr reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct HIDP_CAPS
+        {
+            public ushort usage;
+            public ushort usagePage;
+            public ushort inputReportByteLength;
+            public ushort outputReportByteLength;
+            public ushort featureReportByteLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
+            public ushort[] reserved;
+        }
+
+        // ==========================================
+        // --- 嵌套数据结构与成员变量 ---
+        // ==========================================
+        class LogiDevice
+        {
+            public string DevicePath;
+            public int FeatureId;     // 电池特征码 (0x1F20 / 0x1004 / 0x1001 / 0x1000)
+            public int FeatureIndex;  // 电池特征在该设备特征表中的索引
+            public string FullName;   // 设备完整型号名 (HID++ 0x0005 原始返回)
+            public string DeviceName; // 实际显示名 = 用户别名 ?? 完整名
+            public string Tag;        // 接口短标签 (probeCache 的键)，用于回写别名到设备条目
+            public int Soc;           // 电量百分比 (0-100)
+            public int Voltage;       // 电压 (mV)，仅 0x1F20 / 0x1001 电压型特征有效，其余为 0
+            public bool IsCharging;
+            public bool LowBatteryNotified;
+            public bool InitialNotified;
+            public int FailCount;
+            public int DeviceIndex;   // HID++ 设备通道索引 (直连 0xFF，接收器子设备 1..6)
+        }
+
+        private NotifyIcon trayIcon;
+        private System.Threading.Timer monitorTimer;
+        private Control uiControl;
+        private List<LogiDevice> activeDevices = new List<LogiDevice>();
+
+        // 待迁移别名表：完整型号名 -> 别名。仅用于兼容旧格式 (旧 config 的 aliases 段、旧 aliases.txt)。
+        // 别名现已并入 devices 条目的 Alias 字段；此表里的项会在设备探到/命中时按型号名匹配落到其条目上。
+        private Dictionary<string, string> pendingAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // 用户配置：是否在托盘浮窗中显示电压 (mV)。仅电压型特征 0x1F20/0x1001 有数据，持久化到 config.json
+        private bool showVoltage = false;
+        private MenuItem showVoltageMenuItem;
+
+        // 用户配置：低电量警报阈值 (百分比)，电量 <= 此值且放电时触发气泡警报。持久化到 config.json
+        private int lowBatteryThreshold = 20;
+        private MenuItem thresholdMenuItem;
+
+        // 用户配置：是否写出 battery_debug.txt 调试日志。release 默认关闭，排障时再开。持久化到 config.json
+        // static：因为 LogDebug 是静态方法、且在 LoadConfig 之前就会被 Main 调用，需要尽早确定
+        private static bool debugEnabled = false;
+        private MenuItem debugMenuItem;
+
+        // 用户配置：电量轮询间隔 (秒)，合法区间 5..3600，默认 60。持久化到 config.json
+        private int pollIntervalSec = 60;
+        private MenuItem pollIntervalMenuItem;
+
+        // 用户配置：是否记录电量历史到 battery_history.csv。默认关闭，按需开启。持久化到 config.json
+        // 每次采样追加一行：时间、设备显示名、型号名、电量%、电压mV、充电状态。
+        private bool historyEnabled = false;
+        private MenuItem historyMenuItem;
+
+        // 当前正在探测的接口短标识 (如 "pid_c539 mi_02 col02")，供底层收发日志标注归属。
+        // 探测在单线程内顺序执行，用实例字段贯穿即可，免去给每个协议方法都加参数。
+        private string probeTag = "";
+
+        // 探测结果缓存：设备路径 -> 已探明的通道/特征/型号名。
+        // 探测 (通道测活 + 特征发现 + 读型号名) 很昂贵 (鼠标唤醒可达数百 ms、空槽位要等满超时)，
+        // 而这些信息一旦确定就不会变。**持久化到 config.json 的 devices 段**：首轮探明后写盘，
+        // 启动时加载回来。之后 (含重启) 直接按记录的端口/通道读电量，永不再探测——
+        // 即便设备休眠读不到，端口仍是对的，唤醒后自然就读上了。
+        // (JavaScriptSerializer 需公有属性才能序列化)
+        public class ProbeInfo
+        {
+            public string FullName { get; set; }   // 设备完整型号名 (HID++ 0x0005 原始返回)
+            public string Alias { get; set; }      // 用户自定义别名；为空则显示用 FullName
+            public string FeatureId { get; set; }  // 十六进制字符串如 "0x1001"，便于手动查看
+            public int FeatureIndex { get; set; }
+            public int DeviceIndex { get; set; }
+        }
+        private Dictionary<string, ProbeInfo> probeCache = new Dictionary<string, ProbeInfo>(StringComparer.OrdinalIgnoreCase);
+
+        // 结构性永久跳过集。这些接口因描述符决定 (打不开/非控制端点/不收长报告)
+        // 永远不可能是有效设备，首轮判定后记入，以后枚举直接跳过，连 CreateFile 都不做。
+        // 与 probeCache 一样，设备拔出 (路径从枚举消失) 时清除，以防同口插入新设备时被误跳。
+        private HashSet<string> skipPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // ==========================================
+        // --- 多语言 (i18n) ---
+        // ==========================================
+        // 界面语言："zh" 或 "en"。默认跟随系统区域 (中文系统 zh，其余 en)，config.json 的 language 字段可覆盖。
+        // 只在内存里建中英两份翻译表，零外部依赖，契合单文件编译。
+        private string language = "zh";
+        private MenuItem languageMenuItem;
+
+        // 翻译表：键 -> (zh, en)。面向用户的 UI 文案统一走 L(key) 取当前语言文本。
+        // 调试日志 (LogDebug) 不翻译，仍用中文。
+        private static readonly Dictionary<string, string[]> TRANS = new Dictionary<string, string[]>
+        {
+            // 菜单项
+            { "menu_check_now",   new[] { "立即检测", "Check Now" } },
+            { "menu_set_alias",   new[] { "设置别名", "Set Alias" } },
+            { "menu_threshold",   new[] { "低电量阈值 ({0}%)", "Low Battery Threshold ({0}%)" } },
+            { "menu_interval",    new[] { "轮询间隔 ({0}s)", "Poll Interval ({0}s)" } },
+            { "menu_show_voltage",new[] { "显示电压", "Show Voltage" } },
+            { "menu_debug_log",   new[] { "调试日志", "Debug Log" } },
+            { "menu_history",     new[] { "电量历史记录", "Battery History Log" } },
+            { "menu_language",    new[] { "语言: 中文", "Language: English" } },
+            { "menu_about",       new[] { "关于", "About" } },
+            { "menu_exit",        new[] { "退出", "Exit" } },
+            // 托盘悬浮文字
+            { "tray_searching",   new[] { "罗技电量监控: 正在寻找罗技设备...", "Logi BatMon: searching for devices..." } },
+            { "tray_no_device",   new[] { "罗技电量监控: 未连接设备", "Logi BatMon: no device connected" } },
+            // 通知气泡
+            { "bal_connected_title", new[] { "设备已连接", "Device Connected" } },
+            { "bal_connected_body",  new[] { "成功连上您的 {0}！\n当前电量: {1}% [{2}]", "Connected to {0}!\nBattery: {1}% [{2}]" } },
+            { "bal_low_title",       new[] { "{0} 低电量警报", "{0} Low Battery" } },
+            { "bal_low_body",        new[] { "电量已跌至 {0}%！\n请及时接入充电器，以防关机。", "Battery dropped to {0}%!\nPlease charge soon to avoid shutdown." } },
+            { "status_charging",     new[] { "充电中 (⚡)", "Charging (⚡)" } },
+            { "status_discharging",  new[] { "放电中 (🔋)", "Discharging (🔋)" } },
+            // 别名对话框
+            { "alias_none_title", new[] { "设置别名", "Set Alias" } },
+            { "alias_none_body",  new[] { "当前没有已连接的罗技设备。\n请先确保设备已连接并被检测到。", "No Logitech device connected.\nPlease make sure a device is connected and detected first." } },
+            { "alias_prompt",     new[] { "设备型号: {0}\n\n请输入别名 (留空则恢复使用完整型号名):", "Device: {0}\n\nEnter an alias (leave blank to restore the full model name):" } },
+            // 阈值对话框
+            { "threshold_title",  new[] { "设置低电量阈值", "Set Low Battery Threshold" } },
+            { "threshold_prompt", new[] { "请输入低电量警报阈值 (1-99 的整数百分比):\n当设备电量 <= 此值且处于放电状态时，弹出气泡警报。", "Enter the low battery alert threshold (integer 1-99 %):\nA balloon alert pops when a device is discharging at or below this level." } },
+            { "threshold_invalid",new[] { "请输入 1 到 99 之间的整数。", "Please enter an integer between 1 and 99." } },
+            // 轮询间隔对话框
+            { "interval_title",   new[] { "设置轮询间隔", "Set Poll Interval" } },
+            { "interval_prompt",  new[] { "请输入电量轮询间隔 (5-3600 的整数秒):\n间隔越短越实时，越长越省电。默认 60 秒。", "Enter the battery poll interval (integer 5-3600 seconds):\nShorter is more responsive, longer saves power. Default 60s." } },
+            { "interval_invalid", new[] { "请输入 5 到 3600 之间的整数 (秒)。", "Please enter an integer between 5 and 3600 (seconds)." } },
+            // 通用按钮
+            { "btn_ok",     new[] { "确定", "OK" } },
+            { "btn_cancel", new[] { "取消", "Cancel" } },
+            // 关于
+            { "about_title", new[] { "关于", "About" } },
+            { "about_body",  new[] {
+                "LogitechBatteryMonitor v{0}\n\n- 体积：~40 KB 原生编译\n- 协议：罗技 HID++ 2.0\n- 功能：纯后台运行、动态电池图标、连接弹窗、低电量提醒\n- 多设备、别名、可配置阈值与轮询间隔、中英双语\n\n协议实现参考开源项目 g-web，特此致谢。",
+                "LogitechBatteryMonitor v{0}\n\n- Size: ~40 KB native build\n- Protocol: Logitech HID++ 2.0\n- Features: background service, dynamic battery icon, connect popup, low-battery alert\n- Multi-device, aliases, configurable threshold & poll interval, EN/中文\n\nProtocol implementation derived from the open-source g-web project. Many thanks." } },
+        };
+
+        // 取当前语言的文案；支持 string.Format 占位符。键缺失时回退键名本身，便于发现遗漏。
+        private string L(string key, params object[] args)
+        {
+            string[] pair;
+            string s = TRANS.TryGetValue(key, out pair) ? pair[language == "en" ? 1 : 0] : key;
+            return (args != null && args.Length > 0) ? string.Format(s, args) : s;
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            try
+            {
+                // 在任何 LogDebug 之前先轻量读取 config.json 里的 debugEnabled 开关。
+                // 否则启动横幅会在开关被加载前就尝试写盘。
+                PeekDebugFlag();
+                LogDebug("=== 应用程序启动 ===");
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new Program());
+            }
+            catch (Exception ex)
+            {
+                LogDebug("应用程序在 Main 发生崩溃: " + ex.ToString());
+            }
+        }
+
+        public Program()
+        {
+            // 实例化隐藏控件并强制创建窗口句柄，作为跨线程 UI 派发器 (供后台线程 BeginInvoke 回 UI 线程)
+            uiControl = new Control();
+            IntPtr forceHandle = uiControl.Handle;
+
+            // 默认语言跟随系统区域：中文系统用 zh，其余 en。config.json 的 language 字段可覆盖。
+            language = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh" : "en";
+
+            // 启动即加载统一配置文件 (别名表 + 界面设置)
+            LoadConfig();
+
+            // 1. 初始化系统托盘
+            trayIcon = new NotifyIcon()
+            {
+                Icon = CreateStaticIcon(Color.Gray), // 默认置灰未连接图标
+                Text = L("tray_searching"),
+                ContextMenu = BuildContextMenu(),
+                Visible = true
+            };
+
+            trayIcon.DoubleClick += (s, e) => OnForceCheck(s, e);
+
+            // 2. 启动检测定时器：首次延迟 1 秒快速探测，之后按用户配置的间隔轮询
+            monitorTimer = new System.Threading.Timer(OnPollTimer, null, 1000, pollIntervalSec * 1000);
+        }
+
+        private void OnPollTimer(object state)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+            
+            // 用 BeginInvoke 把轮询派回 UI 线程执行，保证线程安全
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    PollBatteryStatus();
+                }
+                catch (Exception ex)
+                {
+                    LogDebug("轮询电量时发生异常: " + ex.ToString());
+                }
+            }));
+        }
+
+        private void PollBatteryStatus()
+        {
+            LogDebug("--- 开始轮询设备电量 ---");
+
+            // 1. 扫描当前连接的所有支持协议的罗技设备
+            List<LogiDevice> scannedDevices = FindAllLogitechHidppDevices();
+
+            // 2. 对比状态，同步与合并设备会话
+            List<LogiDevice> nextActiveDevices = new List<LogiDevice>();
+
+            foreach (var scan in scannedDevices)
+            {
+                // 寻找之前是否已经存在此设备
+                LogiDevice existing = activeDevices.Find(d => d.DevicePath.Equals(scan.DevicePath, StringComparison.OrdinalIgnoreCase));
+                if (existing != null)
+                {
+                    scan.InitialNotified = existing.InitialNotified;
+                    scan.LowBatteryNotified = existing.LowBatteryNotified;
+                    scan.FailCount = existing.FailCount;
+                }
+
+                // 读写采样
+                if (TryReadDeviceBattery(scan))
+                {
+                    scan.FailCount = 0;
+                    nextActiveDevices.Add(scan);
+                }
+                else
+                {
+                    // 读写失败时提供连续 2 次缓冲，防止无线网卡断连等瞬间抖动导致托盘闪烁
+                    if (existing != null)
+                    {
+                        existing.FailCount++;
+                        if (existing.FailCount <= 2)
+                        {
+                            LogDebug("  -> [" + existing.DeviceName + "] 采样失败，启用抖动防抖保留一次.");
+                            nextActiveDevices.Add(existing);
+                        }
+                    }
+                }
+            }
+
+            activeDevices = nextActiveDevices;
+
+            // 3. 若开启电量历史，把本轮成功采样的设备各追加一行到 CSV
+            if (historyEnabled)
+            {
+                AppendBatteryHistory(nextActiveDevices);
+            }
+
+            // 4. 处理通知派发与托盘 UI 刷新
+            ProcessNotificationsAndUI();
+        }
+
+        // 电量历史文件路径 (与 exe 同目录)
+        private static string HistoryFilePath
+        {
+            get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery_history.csv"); }
+        }
+
+        // 把本轮采样追加到 battery_history.csv。每台设备一行：
+        // 时间, 显示名, 型号名, 电量%, 电压mV, 状态(Charging/Discharging)。
+        // 文件不存在时先写 UTF-8 BOM + 表头 (BOM 让 Excel 正确识别中文)。仅 historyEnabled 时调用。
+        private void AppendBatteryHistory(List<LogiDevice> devices)
+        {
+            if (devices == null || devices.Count == 0) return;
+            try
+            {
+                string path = HistoryFilePath;
+                bool isNew = !System.IO.File.Exists(path);
+                var sb = new System.Text.StringBuilder();
+                if (isNew)
+                {
+                    sb.Append("timestamp,name,model,percent,voltage_mV,status\r\n");
+                }
+                string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                foreach (var dev in devices)
+                {
+                    sb.Append(now).Append(',')
+                      .Append(CsvField(dev.DeviceName)).Append(',')
+                      .Append(CsvField(dev.FullName)).Append(',')
+                      .Append(dev.Soc).Append(',')
+                      .Append(dev.Voltage).Append(',')
+                      .Append(dev.IsCharging ? "Charging" : "Discharging")
+                      .Append("\r\n");
+                }
+                if (isNew)
+                {
+                    // 带 BOM 写入，确保 Excel 按 UTF-8 解析中文显示名/型号名
+                    System.IO.File.WriteAllText(path, sb.ToString(), new System.Text.UTF8Encoding(true));
+                }
+                else
+                {
+                    System.IO.File.AppendAllText(path, sb.ToString(), new System.Text.UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("写入电量历史失败: " + ex.Message);
+            }
+        }
+
+        // CSV 字段转义：含逗号/引号/换行时用双引号包裹，内部引号翻倍
+        private static string CsvField(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.IndexOf(',') >= 0 || s.IndexOf('"') >= 0 || s.IndexOf('\n') >= 0 || s.IndexOf('\r') >= 0)
+            {
+                return "\"" + s.Replace("\"", "\"\"") + "\"";
+            }
+            return s;
+        }
+
+        private bool TryReadDeviceBattery(LogiDevice dev)
+        {
+            IntPtr handle = CreateFile(dev.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (handle == new IntPtr(-1))
+            {
+                return false;
+            }
+
+            try
+            {
+                // 1004 协议读电量用 Function 0x01，其余特征用 Function 0x00 (SendHidpp 内部会 <<4)
+                int func = dev.FeatureId == 0x1004 ? 0x01 : 0x00;
+                byte[] response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500);
+                if (response == null)
+                {
+                    return false;
+                }
+
+                if (dev.FeatureId == 0x1F20)
+                {
+                    int voltage = (response[4] << 8) | response[5];
+                    byte status = response[6];
+                    dev.Voltage = voltage;
+                    dev.IsCharging = (status & 0x02) != 0;
+                    dev.Soc = MapVoltageToSoc(voltage);
+                }
+                else if (dev.FeatureId == 0x1001)
+                {
+                    // BatteryVoltage：param0/param1 为电压(mV, 大端)，param2 为充电标志位
+                    int voltage = (response[4] << 8) | response[5];
+                    byte status = response[6];
+                    dev.Voltage = voltage;
+                    dev.IsCharging = (status & 0x80) != 0; // bit7 表示充电中 (与 Solaar 一致)
+                    dev.Soc = MapVoltageToSoc(voltage);
+                }
+                else if (dev.FeatureId == 0x1004)
+                {
+                    dev.Voltage = 0; // 百分比型特征无电压数据
+                    dev.Soc = response[4];
+                    if (dev.Soc == 0)
+                    {
+                        byte level = response[5];
+                        if (level == 8) dev.Soc = 100;
+                        else if (level == 4) dev.Soc = 50;
+                        else if (level == 2) dev.Soc = 15;
+                        else dev.Soc = 5;
+                    }
+                    byte status = response[6];
+                    dev.IsCharging = status >= 1 && status <= 3;
+                }
+                else if (dev.FeatureId == 0x1000)
+                {
+                    dev.Voltage = 0; // 百分比型特征无电压数据
+                    dev.Soc = response[4];
+                    byte status = response[6];
+                    dev.IsCharging = status >= 1 && status <= 3;
+                }
+
+                return true;
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        private List<LogiDevice> FindAllLogitechHidppDevices()
+        {
+            List<LogiDevice> list = new List<LogiDevice>();
+            // 本轮枚举到的所有罗技接口短标签，用于结束后淘汰已拔出接口的 skipPaths 条目
+            var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Guid hidGuid;
+            HidD_GetHidGuid(out hidGuid);
+            LogDebug("开始枚举系统中的 HID 设备...");
+
+            IntPtr deviceInfoSet = SetupDiGetClassDevs(ref hidGuid, null, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+            if (deviceInfoSet == new IntPtr(-1))
+            {
+                LogDebug("SetupDiGetClassDevs 失败，错误码: " + Marshal.GetLastWin32Error());
+                return list;
+            }
+
+            try
+            {
+                SP_DEVICE_INTERFACE_DATA interfaceData = new SP_DEVICE_INTERFACE_DATA();
+                interfaceData.cbSize = (uint)Marshal.SizeOf(interfaceData);
+
+                uint memberIndex = 0;
+                while (SetupDiEnumDeviceInterfaces(deviceInfoSet, IntPtr.Zero, ref hidGuid, memberIndex++, ref interfaceData))
+                {
+                    uint requiredSize = 0;
+                    SetupDiGetDeviceInterfaceDetail(deviceInfoSet, ref interfaceData, IntPtr.Zero, 0, ref requiredSize, IntPtr.Zero);
+
+                    if (requiredSize == 0) continue;
+
+                    IntPtr detailDataBuffer = Marshal.AllocHGlobal((int)requiredSize);
+                    try
+                    {
+                        int cbSizeVal = IntPtr.Size == 8 ? 8 : (Marshal.SystemDefaultCharSize == 2 ? 6 : 5);
+                        Marshal.WriteInt32(detailDataBuffer, cbSizeVal);
+
+                        if (SetupDiGetDeviceInterfaceDetail(deviceInfoSet, ref interfaceData, detailDataBuffer, requiredSize, ref requiredSize, IntPtr.Zero))
+                        {
+                            IntPtr pDevicePath = new IntPtr(detailDataBuffer.ToInt64() + 4);
+                            string path = Marshal.PtrToStringAuto(pDevicePath);
+
+                            // 只处理罗技设备 (VID 0x046d)
+                            if (path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                if (list.Exists(d => d.DevicePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    continue; // 重复路径，静默忽略
+                                }
+
+                                // probeCache / skipPaths 均以短标签 (如 "pid_c539 mi_02 col02") 为键，
+                                // 而非完整路径——既让 config 可读，又避免路径里的 & 被序列化转义成 &
+                                string tag = ShortTagFromPath(path);
+                                seenTags.Add(tag);
+
+                                // 结构性跳过的接口 (非控制端点/打不开/不收长报告)：永久跳过，连 CreateFile 都免了
+                                if (skipPaths.Contains(tag))
+                                {
+                                    continue;
+                                }
+
+                                // 已成功探明的设备：直接复用记住的通道/特征，跳过昂贵的探测
+                                ProbeInfo cached;
+                                if (probeCache.TryGetValue(tag, out cached))
+                                {
+                                    ApplyPendingAlias(cached); // 把旧格式别名一次性迁入条目
+                                    list.Add(new LogiDevice()
+                                    {
+                                        DevicePath = path,
+                                        Tag = tag,
+                                        FeatureId = ParseFeatureId(cached.FeatureId),
+                                        FeatureIndex = cached.FeatureIndex,
+                                        DeviceIndex = cached.DeviceIndex,
+                                        FullName = cached.FullName,
+                                        DeviceName = DisplayNameOf(cached)
+                                    });
+                                    continue;
+                                }
+
+                                probeTag = tag;
+                                LogDebug("接口 [" + probeTag + "]");
+
+                                int featureId = 0;
+                                int featureIndex = 0;
+                                int deviceIndex = 0xFF;
+                                string deviceName = null;
+                                int probeResult = ProbeAndGetDeviceInfo(path, out featureId, out featureIndex, out deviceIndex, out deviceName);
+
+                                if (probeResult == PROBE_SKIP)
+                                {
+                                    // 结构性不可用，记入永久跳过集，以后不再探测此接口
+                                    skipPaths.Add(tag);
+                                }
+                                else if (probeResult == PROBE_SUCCESS)
+                                {
+                                    ProbeInfo info = new ProbeInfo()
+                                    {
+                                        FeatureId = FeatureIdToHex(featureId),
+                                        FeatureIndex = featureIndex,
+                                        DeviceIndex = deviceIndex,
+                                        FullName = deviceName
+                                    };
+                                    ApplyPendingAlias(info); // 沿用该型号的历史别名 (若有)
+                                    probeCache[tag] = info;
+                                    // 首次探明即持久化到 config.json，重启后直接按此读电量
+                                    SaveConfig();
+                                    list.Add(new LogiDevice()
+                                    {
+                                        DevicePath = path,
+                                        Tag = tag,
+                                        FeatureId = featureId,
+                                        FeatureIndex = featureIndex,
+                                        DeviceIndex = deviceIndex,
+                                        FullName = deviceName,
+                                        DeviceName = DisplayNameOf(info)
+                                    });
+                                    LogDebug("  √ 录入并记住位置 [" + DisplayNameOf(info) + "] 通道=" + deviceIndex + " 特征=0x" + featureId.ToString("X") + " (索引 0x" + featureIndex.ToString("X") + ")");
+                                }
+                                // PROBE_NO_BATTERY：控制端点连通但无电池 (如鼠标休眠假连通)，不缓存、不跳过，下轮重探
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(detailDataBuffer);
+                    }
+                }
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(deviceInfoSet);
+            }
+
+            // skipPaths 是会话级的结构性跳过集：本轮没枚举到的路径清掉，
+            // 这样同一物理口下次插入新设备时会重新探测，不被旧条目误跳。
+            // 注意：probeCache 是持久记忆，不在此淘汰——设备关机/休眠导致路径暂时消失时，
+            // 仍要保留记住的端口位置，待其回来直接读电量。
+            skipPaths.RemoveWhere(t => !seenTags.Contains(t));
+
+            LogDebug("本次枚举结束，共成功识别到 " + list.Count + " 个有效罗技外设.");
+            return list;
+        }
+
+        private int ProbeAndGetDeviceInfo(string path, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
+        {
+            featureId = 0;
+            featureIndex = 0;
+            deviceIndex = 0xFF;
+            deviceName = "罗技设备";
+            bool writeFailedStructural = false; // 写失败 (端点不收长报告) 标记，作用域需覆盖到方法末尾的 return
+
+            // 尝试以共享读写打开设备
+            IntPtr handle = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (handle == new IntPtr(-1))
+            {
+                LogDebug("  跳过：无法打开 (错误码 " + Marshal.GetLastWin32Error() + "，多为被独占或键盘接口)");
+                return PROBE_SKIP; // 打不开是结构性的 (键盘独占等)，永久跳过
+            }
+
+            try
+            {
+                // 1. 验证 Usage Page (必须是罗技专用的控制页面端点)
+                IntPtr preparsedData;
+                if (HidD_GetPreparsedData(handle, out preparsedData))
+                {
+                    HIDP_CAPS caps = new HIDP_CAPS();
+                    if (HidP_GetCaps(preparsedData, ref caps) >= 0)
+                    {
+                        bool isControlEndpoint = caps.usagePage == 0xFF00 || caps.usagePage == 0xFF43;
+                        LogDebug("  UsagePage=0x" + caps.usagePage.ToString("X") + " Usage=0x" + caps.usage.ToString("X")
+                            + (isControlEndpoint ? " (HID++ 控制端点)" : " → 跳过：非控制端点"));
+                        if (!isControlEndpoint)
+                        {
+                            HidD_FreePreparsedData(preparsedData);
+                            return PROBE_SKIP; // 非控制端点由描述符决定，永久跳过
+                        }
+                    }
+                    else
+                    {
+                        LogDebug("  跳过：HidP_GetCaps 失败");
+                        HidD_FreePreparsedData(preparsedData);
+                        return PROBE_SKIP;
+                    }
+                    HidD_FreePreparsedData(preparsedData);
+                }
+                else
+                {
+                    LogDebug("  跳过：HidD_GetPreparsedData 失败");
+                    return PROBE_SKIP;
+                }
+
+                // 2. 遍历可能的设备通道：0xFF (直连/单接收器) -> 1..6 (优联/Bolt 多设备接收器子通道)
+                int[] candidateChannels = new int[] { 0xFF, 1, 2, 3, 4, 5, 6 };
+                for (int ci = 0; ci < candidateChannels.Length; ci++)
+                {
+                    int channel = candidateChannels[ci];
+                    int rtt;
+                    int probe = CheckProtocolVersion(handle, channel, out rtt);
+
+                    if (probe == PROBE_WRITE_FAILED)
+                    {
+                        // WriteFile 失败：此端点根本不收长报告，换通道也必然一样。
+                        // 这是端点描述符决定的结构性属性，永不改变 → 标记为可永久跳过
+                        LogDebug("  通道 " + channel + " 写入失败 → 此端点不支持 HID++ 长报告，跳过该接口");
+                        writeFailedStructural = true;
+                        break;
+                    }
+                    if (probe == PROBE_NO_RESPONSE)
+                    {
+                        LogDebug("  通道 " + channel + " 无响应 (" + rtt + "ms，空槽位)");
+                        continue;
+                    }
+
+                    LogDebug("  通道 " + channel + " 连通 (" + rtt + "ms) → 探测电池特征码");
+                    deviceIndex = channel;
+
+                    // 3. 在已确认连通的通道上，按优先级探测已知电池特征码：
+                    //    0x1F20 (耳机电压) -> 0x1004 (UnifiedBattery 百分比) -> 0x1001 (鼠标电压) -> 0x1000 (旧版百分比)
+                    int[] batteryFeatures = new int[] { 0x1F20, 0x1004, 0x1001, 0x1000 };
+                    foreach (int fid in batteryFeatures)
+                    {
+                        int idx = QueryFeatureIndex(handle, channel, fid);
+                        if (idx > 0)
+                        {
+                            featureId = fid;
+                            featureIndex = idx;
+                            LogDebug("    特征 0x" + fid.ToString("X") + " 支持 (索引 0x" + featureIndex.ToString("X") + ")");
+                            break;
+                        }
+                        LogDebug("    特征 0x" + fid.ToString("X") + " 不支持");
+                    }
+                    if (featureId == 0)
+                    {
+                        LogDebug("    所有电池特征码均不支持");
+                    }
+                    break; // 通道已连通，无需再试其它通道
+                }
+
+                if (featureId > 0 && featureIndex > 0)
+                {
+                    // 优先通过 HID++ 特征 0x0005 (DeviceName) 向设备本身查询真实型号名。
+                    // 接收器场景下 HidD_GetProductString 只会返回接收器自己的 "USB Receiver"，
+                    // 必须按 HID++ 协议问子设备本体才能拿到鼠标真名 (如 "G502 LIGHTSPEED")。
+                    string hidppName = GetDeviceNameViaHidpp(handle, deviceIndex);
+                    if (!string.IsNullOrEmpty(hidppName))
+                    {
+                        deviceName = hidppName.Trim(); // 默认保留完整型号名
+                    }
+                    else
+                    {
+                        // 回退方案：直连设备 (如耳机 0xFF) 的 USB 产品名通常就是真名
+                        System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+                        if (HidD_GetProductString(handle, sb, 512))
+                        {
+                            LogDebug("    型号名回退用 USB 产品名 (设备不支持 0x0005)");
+                            deviceName = sb.ToString().Trim();
+                        }
+                    }
+                    return PROBE_SUCCESS;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("  探测异常: " + ex.Message);
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+
+            // 走到这里：端点能打开、是控制端点，但没读到电池。
+            // 若是写失败 (结构性，端点不收长报告) → 可永久跳过；
+            // 否则是控制端点连通但当前无电池数据 (如鼠标休眠的假连通) → 需后续重试，不缓存
+            return writeFailedStructural ? PROBE_SKIP : PROBE_NO_BATTERY;
+        }
+
+        // CheckProtocolVersion 的三态返回
+        const int PROBE_WRITE_FAILED = -1; // WriteFile 失败：端点不收长报告
+        const int PROBE_NO_RESPONSE = 0;   // 写出成功但无应答：空槽位/休眠
+        const int PROBE_CONNECTED = 1;     // 通道连通
+
+        // ProbeAndGetDeviceInfo 的三态返回，决定缓存策略
+        const int PROBE_SKIP = -1;       // 结构性不可用 (打不开/非控制端点/不收长报告)：硬件描述符决定，永不变，可永久缓存路径直接跳过
+        const int PROBE_NO_BATTERY = 0;  // 控制端点能通但没读到电池 (可能是设备休眠的假连通)：不缓存，每轮重探，保住唤醒发现
+        const int PROBE_SUCCESS = 1;     // 成功读到电池特征：进 probeCache
+
+        private int CheckProtocolVersion(IntPtr handle, int deviceIndex, out int rttMs)
+        {
+            // Root.GetProtocolVersion：特征索引 0x00，功能号 0x01。测活超时，空槽位到时放弃
+            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x01, PROBE_TIMEOUT_MS, out rttMs);
+            if (response == null)
+            {
+                // 区分“写失败”与“写成功但读超时”：rttMs<0 约定为写失败
+                return rttMs < 0 ? PROBE_WRITE_FAILED : PROBE_NO_RESPONSE;
+            }
+            // 正常应答，或任意错误包 (0xFF) —— 只要有响应就说明通道连通
+            bool ok = (response[2] == 0x00 && response[3] == 0x10) || response[2] == 0xFF || response[1] == 0xFF;
+            return ok ? PROBE_CONNECTED : PROBE_NO_RESPONSE;
+        }
+
+        private int QueryFeatureIndex(IntPtr handle, int deviceIndex, int featureId)
+        {
+            // Root(索引 0) func0 GetFeature，载荷为待查特征 ID 的高/低字节
+            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x00, 800,
+                (byte)((featureId >> 8) & 0xFF), (byte)(featureId & 0xFF));
+            if (response == null) return 0; // 超时或无响应
+            if (response[2] != 0x00 || response[3] != 0x00) return -1;
+            int index = response[4];
+            return index > 0 ? index : -1; // >0 表示支持，否则设备响应了但不支持该特征
+        }
+
+        // 通过 HID++ 特征 0x0005 (DeviceName) 向设备本体查询型号名。
+        // 接收器 (Lightspeed/优联/Bolt) 下 HidD_GetProductString 只返回接收器自身的 "USB Receiver"，
+        // 必须按协议问子设备才能拿到鼠标真名。流程: GetFeature(0x0005) 取索引 ->
+        // func0 (getCount) 取名字长度 -> 循环 func1 (getName, 每次 16 字节) 拼接。
+        private string GetDeviceNameViaHidpp(IntPtr handle, int deviceIndex)
+        {
+            try
+            {
+                // 1. 查询 0x0005 (DeviceName) 特征的索引
+                int nameFeatureIndex = QueryFeatureIndex(handle, deviceIndex, 0x0005);
+                if (nameFeatureIndex <= 0)
+                {
+                    return null; // 设备不支持 0x0005
+                }
+
+                // 2. func 0x00 (getDeviceNameCount) 读取名字总长度
+                byte[] respLen = SendHidpp(handle, deviceIndex, nameFeatureIndex, 0x00, 800);
+                if (respLen == null) return null;
+
+                int nameLength = respLen[4]; // 缓冲首字节是 Report ID，数据区从 [4] 开始
+                if (nameLength <= 0 || nameLength > 200) return null;
+
+                // 3. 循环 func 0x01 (getDeviceName)，每次传入偏移量，回 16 字节
+                byte[] nameBytes = new byte[nameLength];
+                int filled = 0;
+                while (filled < nameLength)
+                {
+                    byte[] respName = SendHidpp(handle, deviceIndex, nameFeatureIndex, 0x01, 800, (byte)filled);
+                    if (respName == null) break;
+
+                    int chunk = Math.Min(16, nameLength - filled);
+                    for (int k = 0; k < chunk; k++)
+                    {
+                        nameBytes[filled + k] = respName[4 + k];
+                    }
+                    filled += chunk;
+                }
+
+                if (filled <= 0) return null;
+
+                // ASCII 解码到第一个 0 终止符为止
+                int realLen = 0;
+                while (realLen < filled && nameBytes[realLen] != 0) realLen++;
+                string name = System.Text.Encoding.ASCII.GetString(nameBytes, 0, realLen).Trim();
+                return string.IsNullOrEmpty(name) ? null : name;
+            }
+            catch (Exception ex)
+            {
+                LogDebug("        -> [HID++ 0x0005 查询异常]: " + ex.Message);
+                return null;
+            }
+        }
+
+        private void ProcessNotificationsAndUI()
+        {
+            if (activeDevices.Count == 0)
+            {
+                trayIcon.Icon = CreateStaticIcon(Color.Gray);
+                trayIcon.Text = L("tray_no_device");
+                return;
+            }
+
+            // 1. 拼接托盘浮窗 Text：每台设备独占一行 (\r\n 换行)。
+            //    注意：NotifyIcon.Text 在传统外壳下硬上限为 63 字符，超出会被截断。
+            List<string> devInfos = new List<string>();
+            foreach (var dev in activeDevices)
+            {
+                string icon = dev.IsCharging ? "⚡" : "🔋";
+                string line = dev.DeviceName + ":" + dev.Soc + "%";
+                if (showVoltage && dev.Voltage > 0)
+                {
+                    line += "(" + dev.Voltage + "mV)";
+                }
+                line += "[" + icon + "]";
+                devInfos.Add(line);
+            }
+            string trayText = string.Join("\r\n", devInfos.ToArray());
+            if (trayText.Length > 63)
+            {
+                trayText = trayText.Substring(0, 60) + "...";
+            }
+            trayIcon.Text = trayText;
+
+            // 2. 托盘电量图标：显示当前电量最吃紧的非充电设备
+            LogiDevice worstDevice = null;
+            foreach (var dev in activeDevices)
+            {
+                if (worstDevice == null)
+                {
+                    worstDevice = dev;
+                }
+                else
+                {
+                    // 优先选择处于放电状态的设备展示图标，如果都是放电或都是充电，则选择电量更低的那个
+                    if (worstDevice.IsCharging && !dev.IsCharging)
+                    {
+                        worstDevice = dev;
+                    }
+                    else if (worstDevice.IsCharging == dev.IsCharging && dev.Soc < worstDevice.Soc)
+                    {
+                        worstDevice = dev;
+                    }
+                }
+            }
+
+            if (worstDevice != null)
+            {
+                Icon oldIcon = trayIcon.Icon;
+                trayIcon.Icon = CreateBatteryIcon(worstDevice.Soc, worstDevice.IsCharging);
+                if (oldIcon != null && oldIcon != SystemIcons.Application)
+                {
+                    oldIcon.Dispose();
+                }
+            }
+
+            // 3. 处理各设备的首次连接通知与低电量警告
+            foreach (var dev in activeDevices)
+            {
+                string statusStr = dev.IsCharging ? L("status_charging") : L("status_discharging");
+
+                // 首次识别弹窗
+                if (!dev.InitialNotified)
+                {
+                    trayIcon.ShowBalloonTip(3000, L("bal_connected_title"), L("bal_connected_body", dev.DeviceName, dev.Soc, statusStr), ToolTipIcon.Info);
+                    dev.InitialNotified = true;
+                }
+
+                // 低电警报 (阈值可配置)
+                if (dev.Soc <= lowBatteryThreshold && !dev.IsCharging)
+                {
+                    if (!dev.LowBatteryNotified)
+                    {
+                        trayIcon.ShowBalloonTip(5000, L("bal_low_title", dev.DeviceName), L("bal_low_body", dev.Soc), ToolTipIcon.Warning);
+                        dev.LowBatteryNotified = true;
+                    }
+                }
+                else
+                {
+                    dev.LowBatteryNotified = false;
+                }
+            }
+        }
+
+        // ==========================================
+        // --- 带有超时取消的非阻塞 USB 读写 ---
+        // ==========================================
+        // 构建并发送一个 HID++ 2.0 长报告 (固定 20 字节)，返回 20 字节响应或 null。
+        // 报文布局：[0]=Report ID 0x11，[1]=设备索引，[2]=特征索引，[3]=功能号<<4，[4..]=载荷。
+        // 无 out 重载：用于已连通通道上的特征/名字查询，不关心 rtt 与写失败细分。
+        private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, params byte[] payload)
+        {
+            int rtt;
+            return SendHidpp(handle, deviceIndex, featIndex, func, timeoutMs, out rtt, payload);
+        }
+
+        // 主签名：通过 out rttMs 回传本次收发的实际耗时 (ms)。
+        // 约定 rttMs = -1 表示 WriteFile 失败 (端点不收长报告)，>=0 表示写成功后的读耗时。
+        private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, out int rttMs, params byte[] payload)
+        {
+            byte[] req = new byte[20];
+            req[0] = 0x11;
+            req[1] = (byte)deviceIndex;
+            req[2] = (byte)featIndex;
+            req[3] = (byte)(func << 4);
+            if (payload != null)
+            {
+                for (int i = 0; i < payload.Length && 4 + i < 20; i++) req[4 + i] = payload[i];
+            }
+
+            rttMs = -1;
+            uint written = 0;
+            bool writeOk = WriteFile(handle, req, (uint)req.Length, out written, IntPtr.Zero);
+            if (!writeOk || written != req.Length)
+            {
+                return null; // rttMs 保持 -1：写失败
+            }
+
+            byte[] readBuf = new byte[20];
+            uint read = 0;
+
+            // 计时从写出后开始，到读完成结束，即设备的实际回包延迟
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            bool completed = false;
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                Thread.Sleep(timeoutMs);
+                if (!completed)
+                {
+                    CancelIoEx(handle, IntPtr.Zero);
+                }
+            });
+
+            bool readOk = ReadFile(handle, readBuf, (uint)readBuf.Length, out read, IntPtr.Zero);
+            completed = true;
+            sw.Stop();
+            rttMs = (int)sw.ElapsedMilliseconds;
+
+            return (readOk && read == readBuf.Length) ? readBuf : null;
+        }
+
+        // 在完整 LoadConfig 之前，仅从 config.json 轻量探出 debugEnabled 开关。
+        // 因为 LogDebug 是静态方法且在构造函数 LoadConfig 之前就被 Main 调用，
+        // 必须尽早确定开关，否则启动阶段的日志会被误判。失败时静默保持默认 (关闭)。
+        static void PeekDebugFlag()
+        {
+            try
+            {
+                string cfgPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
+                if (!System.IO.File.Exists(cfgPath)) return;
+                string json = System.IO.File.ReadAllText(cfgPath);
+                if (string.IsNullOrEmpty(json.Trim())) return;
+                var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+                AppConfig cfg = serializer.Deserialize<AppConfig>(json);
+                if (cfg != null) debugEnabled = cfg.debugEnabled;
+            }
+            catch {}
+        }
+
+        static void LogDebug(string msg)
+        {
+            // release 默认关闭日志，避免后台静默写盘；排障时通过托盘菜单或 config.json 打开
+            if (!debugEnabled) return;
+            try
+            {
+                string logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery_debug.txt");
+                // 始终追加，跨启动累积历史；启动横幅作为分隔线留在同一份连续日志里。
+                // 防止无限增长：超过 2MB 时丢弃旧内容，只保留尾部约 1MB。
+                try
+                {
+                    var fi = new System.IO.FileInfo(logPath);
+                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    {
+                        byte[] all = System.IO.File.ReadAllBytes(logPath);
+                        int keep = 1024 * 1024;
+                        byte[] tail = new byte[keep];
+                        Array.Copy(all, all.Length - keep, tail, 0, keep);
+                        System.IO.File.WriteAllBytes(logPath, tail);
+                    }
+                }
+                catch {}
+                System.IO.File.AppendAllText(logPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + "\r\n");
+            }
+            catch {}
+        }
+
+        // ==========================================
+        // --- 动态图标绘制算法 ---
+        // ==========================================
+        private Icon CreateBatteryIcon(int soc, bool isCharging)
+        {
+            using (Bitmap bmp = new Bitmap(16, 16))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+
+                Color themeColor;
+                if (isCharging) themeColor = Color.Yellow;
+                else if (soc <= lowBatteryThreshold) themeColor = Color.Red;
+                else themeColor = Color.LimeGreen;
+
+                // 1. 画电池外壳边框
+                using (Pen pen = new Pen(themeColor, 1))
+                {
+                    g.DrawRectangle(pen, 0, 3, 12, 9);
+                }
+
+                // 2. 画电池正极小突起
+                using (Brush brush = new SolidBrush(themeColor))
+                {
+                    g.FillRectangle(brush, 13, 6, 2, 3);
+                }
+
+                // 3. 画电量填充
+                int fillWidth = (int)Math.Round(10.0 * soc / 100.0);
+                if (fillWidth > 0)
+                {
+                    if (fillWidth > 10) fillWidth = 10;
+                    using (Brush brush = new SolidBrush(themeColor))
+                    {
+                        g.FillRectangle(brush, 2, 5, fillWidth, 6);
+                    }
+                }
+
+                // 4. 充电状态下绘制一个小闪电 (⚡)
+                if (isCharging)
+                {
+                    PointF[] lightningPoints = new PointF[] {
+                        new PointF(7, 1),
+                        new PointF(4, 8),
+                        new PointF(7, 8),
+                        new PointF(5, 14),
+                        new PointF(10, 6),
+                        new PointF(7, 6)
+                    };
+                    using (Brush brush = new SolidBrush(Color.Gold))
+                    {
+                        g.FillPolygon(brush, lightningPoints);
+                    }
+                    using (Pen borderPen = new Pen(Color.Black, 0.5f))
+                    {
+                        g.DrawPolygon(borderPen, lightningPoints);
+                    }
+                }
+
+                // GetHicon 产生一个非托管 HICON。用它构造临时 Icon 后克隆出一份完全托管的副本，
+                // 再立即 DestroyIcon 释放原始句柄，避免 GDI 句柄泄漏。返回的克隆体可安全 Dispose。
+                IntPtr hIcon = bmp.GetHicon();
+                using (Icon tmp = Icon.FromHandle(hIcon))
+                {
+                    Icon managed = (Icon)tmp.Clone();
+                    DestroyIcon(hIcon);
+                    return managed;
+                }
+            }
+        }
+
+        private Icon CreateStaticIcon(Color c)
+        {
+            using (Bitmap bmp = new Bitmap(16, 16))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                using (Pen pen = new Pen(c, 1))
+                {
+                    g.DrawRectangle(pen, 0, 3, 12, 9);
+                }
+                using (Brush brush = new SolidBrush(c))
+                {
+                    g.FillRectangle(brush, 13, 6, 2, 3);
+                    g.FillRectangle(brush, 2, 5, 3, 6); // 填充一点点置灰电量
+                }
+                IntPtr hIcon = bmp.GetHicon();
+                using (Icon tmp = Icon.FromHandle(hIcon))
+                {
+                    Icon managed = (Icon)tmp.Clone();
+                    DestroyIcon(hIcon);
+                    return managed;
+                }
+            }
+        }
+
+        // ==========================================
+        // --- 菜单交互逻辑 ---
+        // ==========================================
+        private void OnForceCheck(object sender, EventArgs e)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+
+            // 派回 UI 线程执行，与定时轮询 OnPollTimer 走同一条线程，
+            // 避免菜单"立即检测"/双击与定时轮询并发改写 activeDevices 和 trayIcon
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    PollBatteryStatus();
+                }
+                catch (Exception ex)
+                {
+                    LogDebug("立即检测时发生异常: " + ex.ToString());
+                }
+            }));
+        }
+
+        private void OnAbout(object sender, EventArgs e)
+        {
+            MessageBox.Show(L("about_body", APP_VERSION), L("about_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void OnExit(object sender, EventArgs e)
+        {
+            trayIcon.Visible = false;
+            monitorTimer.Dispose();
+            Application.Exit();
+        }
+
+        // ==========================================
+        // --- 统一配置持久化 (config.json) ---
+        // ==========================================
+        // 别名表与界面设置统一存到同目录 config.json，结构如下：
+        // {
+        //   "showVoltage": false,
+        //   "aliases": { "设备完整型号名": "自定义别名", ... }
+        // }
+        private static string ConfigFilePath
+        {
+            get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json"); }
+        }
+
+        // 序列化用的配置载体 (JavaScriptSerializer 反序列化用；写盘走 SaveConfig 手工拼接以控制字段顺序)
+        public class AppConfig
+        {
+            public bool showVoltage { get; set; }
+            public int lowBatteryThreshold { get; set; }
+            public bool debugEnabled { get; set; }
+            public int pollIntervalSec { get; set; }
+            public bool historyEnabled { get; set; } // 是否记录电量历史到 battery_history.csv
+            public string language { get; set; } // "zh" / "en"；缺省时跟随系统区域
+            // 旧格式遗留：早期把别名单独存这里。现已并入 devices 条目的 Alias 字段，
+            // 仅在读取旧 config 时用于迁移，写盘不再输出此段。
+            public Dictionary<string, string> aliases { get; set; }
+            // 已记住的设备：短标签 (如 "pid_c539 mi_02 col02") -> 通道/特征/型号名/别名。
+            // 首次探测成功后写入，重启后直接按此读电量，不再探测。
+            public Dictionary<string, ProbeInfo> devices { get; set; }
+        }
+
+        // 启动时一次性加载别名表与界面设置
+        private void LoadConfig()
+        {
+            try
+            {
+                pendingAliases.Clear();
+                if (!System.IO.File.Exists(ConfigFilePath))
+                {
+                    // config.json 尚不存在：先尝试从旧版 aliases.txt / settings.txt 一次性迁移
+                    MigrateLegacyConfig();
+                    // 迁移后仍无配置文件 (全新安装、无旧文件)，用当前默认值生成一份，便于用户查看与手动编辑
+                    if (!System.IO.File.Exists(ConfigFilePath))
+                    {
+                        SaveConfig();
+                        LogDebug("未找到 config.json，已生成默认配置文件.");
+                    }
+                    return;
+                }
+
+                string json = System.IO.File.ReadAllText(ConfigFilePath);
+                if (string.IsNullOrEmpty(json.Trim())) return;
+
+                var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+                AppConfig cfg = serializer.Deserialize<AppConfig>(json);
+                if (cfg == null) return;
+
+                showVoltage = cfg.showVoltage;
+                debugEnabled = cfg.debugEnabled;
+                historyEnabled = cfg.historyEnabled;
+                // 阈值合法区间 1..99，超出或缺省 (0) 时回退默认 20
+                if (cfg.lowBatteryThreshold >= 1 && cfg.lowBatteryThreshold <= 99)
+                {
+                    lowBatteryThreshold = cfg.lowBatteryThreshold;
+                }
+                // 轮询间隔合法区间 5..3600 秒，超出或缺省 (0) 时回退默认 60
+                if (cfg.pollIntervalSec >= 5 && cfg.pollIntervalSec <= 3600)
+                {
+                    pollIntervalSec = cfg.pollIntervalSec;
+                }
+                // 界面语言：config 显式指定 zh/en 时覆盖系统默认值；其余值忽略
+                if (cfg.language == "zh" || cfg.language == "en")
+                {
+                    language = cfg.language;
+                }
+                // 旧格式遗留的别名表：仅作迁移过渡，按型号名暂存，设备探到后落到其条目的 Alias
+                if (cfg.aliases != null)
+                {
+                    foreach (var kv in cfg.aliases)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                        {
+                            pendingAliases[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                // 加载已记住的设备：之后按此直接读电量，不再探测。别名随条目一并读回
+                probeCache.Clear();
+                if (cfg.devices != null)
+                {
+                    foreach (var kv in cfg.devices)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null)
+                        {
+                            probeCache[kv.Key] = kv.Value;
+                        }
+                    }
+                    LogDebug("从配置加载了 " + probeCache.Count + " 个已记住的设备位置.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("加载配置 config.json 失败: " + ex.Message);
+            }
+        }
+
+        // 一次性迁移旧版分散配置 (aliases.txt / settings.txt) 到 config.json，迁移后删除旧文件
+        private void MigrateLegacyConfig()
+        {
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string oldAliasPath = System.IO.Path.Combine(baseDir, "aliases.txt");
+                string oldSettingsPath = System.IO.Path.Combine(baseDir, "settings.txt");
+
+                bool hasOldAlias = System.IO.File.Exists(oldAliasPath);
+                bool hasOldSettings = System.IO.File.Exists(oldSettingsPath);
+                if (!hasOldAlias && !hasOldSettings) return; // 没有旧文件，全新安装
+
+                // 1. 解析旧别名表 (每行: 完整名=别名)
+                if (hasOldAlias)
+                {
+                    foreach (string line in System.IO.File.ReadAllLines(oldAliasPath))
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
+
+                        int eq = trimmed.IndexOf('=');
+                        if (eq <= 0) continue;
+
+                        string full = trimmed.Substring(0, eq).Trim();
+                        string alias = trimmed.Substring(eq + 1).Trim();
+                        if (full.Length > 0 && alias.Length > 0)
+                        {
+                            pendingAliases[full] = alias;
+                        }
+                    }
+                }
+
+                // 2. 解析旧界面设置 (每行: key=value)
+                if (hasOldSettings)
+                {
+                    foreach (string line in System.IO.File.ReadAllLines(oldSettingsPath))
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
+
+                        int eq = trimmed.IndexOf('=');
+                        if (eq <= 0) continue;
+
+                        string key = trimmed.Substring(0, eq).Trim();
+                        string val = trimmed.Substring(eq + 1).Trim();
+                        if (key.Equals("showVoltage", StringComparison.OrdinalIgnoreCase))
+                        {
+                            showVoltage = val.Equals("1") || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                }
+
+                // 3. 写出统一的 config.json
+                SaveConfig();
+                LogDebug("已将旧版 aliases.txt / settings.txt 迁移至 config.json.");
+
+                // 4. 删除旧文件
+                if (hasOldAlias) System.IO.File.Delete(oldAliasPath);
+                if (hasOldSettings) System.IO.File.Delete(oldSettingsPath);
+                LogDebug("旧版配置文件已清理完毕.");
+            }
+            catch (Exception ex)
+            {
+                LogDebug("迁移旧版配置失败: " + ex.Message);
+            }
+        }
+
+        // 写回 config.json。手工拼接 JSON 而非用 JavaScriptSerializer，
+        // 目的有二：① 字段顺序稳定可读 (序列化器按反射顺序输出，会乱)；
+        // ② 避免序列化器把 & 等字符转义成 &。别名随各设备条目一并写出。
+        private void SaveConfig()
+        {
+            try
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.Append("{\r\n");
+                sb.Append("  \"showVoltage\": ").Append(showVoltage ? "true" : "false").Append(",\r\n");
+                sb.Append("  \"lowBatteryThreshold\": ").Append(lowBatteryThreshold).Append(",\r\n");
+                sb.Append("  \"debugEnabled\": ").Append(debugEnabled ? "true" : "false").Append(",\r\n");
+                sb.Append("  \"historyEnabled\": ").Append(historyEnabled ? "true" : "false").Append(",\r\n");
+                sb.Append("  \"pollIntervalSec\": ").Append(pollIntervalSec).Append(",\r\n");
+                sb.Append("  \"language\": \"").Append(JsonEscape(language)).Append("\",\r\n");
+                sb.Append("  \"devices\": {");
+
+                int n = 0;
+                foreach (var kv in probeCache)
+                {
+                    ProbeInfo info = kv.Value;
+                    if (info == null) continue;
+                    sb.Append(n++ == 0 ? "\r\n" : ",\r\n");
+                    sb.Append("    \"").Append(JsonEscape(kv.Key)).Append("\": {\r\n");
+                    sb.Append("      \"FeatureId\": \"").Append(JsonEscape(info.FeatureId)).Append("\",\r\n");
+                    sb.Append("      \"FeatureIndex\": ").Append(info.FeatureIndex).Append(",\r\n");
+                    sb.Append("      \"DeviceIndex\": ").Append(info.DeviceIndex).Append(",\r\n");
+                    sb.Append("      \"FullName\": \"").Append(JsonEscape(info.FullName)).Append("\",\r\n");
+                    sb.Append("      \"Alias\": \"").Append(JsonEscape(info.Alias)).Append("\"\r\n");
+                    sb.Append("    }");
+                }
+                sb.Append(n > 0 ? "\r\n  }\r\n" : "}\r\n");
+                sb.Append("}\r\n");
+
+                System.IO.File.WriteAllText(ConfigFilePath, sb.ToString());
+            }
+            catch (Exception ex)
+            {
+                LogDebug("保存配置 config.json 失败: " + ex.Message);
+            }
+        }
+
+        // 转义 JSON 字符串里的特殊字符 (引号、反斜杠、控制符)。不转义 &，保持路径可读
+        private static string JsonEscape(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new System.Text.StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        // 从设备接口路径提取一个简短可读的标识，作为调试日志里区分接口的标签。
+        // 例: "\\?\hid#vid_046d&pid_c539&mi_02&col02#..." -> "pid_c539 mi_02 col02"
+        // 拿不到任何字段时回退用路径尾部哈希，至少保证不同接口标签不同。
+        private static string ShortTagFromPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "?";
+            var parts = new List<string>();
+            foreach (string key in new[] { "pid_", "mi_", "col" })
+            {
+                int i = path.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+                if (i < 0) continue;
+                int j = i + key.Length;
+                int end = j;
+                while (end < path.Length && Uri.IsHexDigit(path[end])) end++;
+                if (end > j) parts.Add(key + path.Substring(j, end - j));
+            }
+            if (parts.Count > 0) return string.Join(" ", parts.ToArray());
+            return "hash" + (path.GetHashCode() & 0xFFFF).ToString("X4");
+        }
+
+        // 把特征码格式化为十六进制字符串 (如 0x1001)，写入 config 便于人眼识别
+        private static string FeatureIdToHex(int featureId)
+        {
+            return "0x" + featureId.ToString("X4");
+        }
+
+        // 解析 config 里的十六进制特征码字符串，兼容十进制与异常输入 (失败回 0)
+        private static int ParseFeatureId(string hex)
+        {
+            if (string.IsNullOrEmpty(hex)) return 0;
+            hex = hex.Trim();
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                int v;
+                return int.TryParse(hex.Substring(2), System.Globalization.NumberStyles.HexNumber, null, out v) ? v : 0;
+            }
+            int d;
+            return int.TryParse(hex, out d) ? d : 0;
+        }
+
+        // 设备条目的最终显示名：有别名用别名，否则回退到完整型号名
+        private static string DisplayNameOf(ProbeInfo info)
+        {
+            if (info == null) return "罗技设备";
+            if (!string.IsNullOrEmpty(info.Alias)) return info.Alias;
+            if (!string.IsNullOrEmpty(info.FullName)) return info.FullName;
+            return "罗技设备";
+        }
+
+        // 把旧格式遗留的别名 (按型号名暂存) 落到对应设备条目的 Alias 上，一次性迁移
+        private void ApplyPendingAlias(ProbeInfo info)
+        {
+            if (info == null || string.IsNullOrEmpty(info.FullName)) return;
+            if (!string.IsNullOrEmpty(info.Alias)) return; // 已有别名，不覆盖
+            string alias;
+            if (pendingAliases.TryGetValue(info.FullName, out alias) && !string.IsNullOrEmpty(alias))
+            {
+                info.Alias = alias;
+            }
+        }
+
+        private void OnToggleShowVoltage(object sender, EventArgs e)
+        {
+            showVoltage = !showVoltage;
+            if (showVoltageMenuItem != null) showVoltageMenuItem.Checked = showVoltage;
+            SaveConfig();
+            ProcessNotificationsAndUI(); // 立即刷新浮窗显示
+        }
+
+        private void OnToggleDebug(object sender, EventArgs e)
+        {
+            debugEnabled = !debugEnabled;
+            if (debugMenuItem != null) debugMenuItem.Checked = debugEnabled;
+            SaveConfig();
+            if (debugEnabled)
+            {
+                // 追加一条开启标记，日志不再清空、跨启动累积
+                LogDebug("=== 调试日志已通过托盘菜单开启 ===");
+            }
+        }
+
+        private void OnToggleHistory(object sender, EventArgs e)
+        {
+            historyEnabled = !historyEnabled;
+            if (historyMenuItem != null) historyMenuItem.Checked = historyEnabled;
+            SaveConfig();
+        }
+
+        // 刷新两个带当前值的菜单项文字，单一来源，构造时与值变更后统一调用
+        private void RefreshValueMenuLabels()
+        {
+            if (thresholdMenuItem != null) thresholdMenuItem.Text = L("menu_threshold", lowBatteryThreshold);
+            if (pollIntervalMenuItem != null) pollIntervalMenuItem.Text = L("menu_interval", pollIntervalSec);
+        }
+
+        // 按当前语言构建托盘右键菜单。构造时与语言切换后统一调用，保证整份菜单文案随语言更新。
+        private ContextMenu BuildContextMenu()
+        {
+            showVoltageMenuItem = new MenuItem(L("menu_show_voltage"), OnToggleShowVoltage);
+            showVoltageMenuItem.Checked = showVoltage;
+
+            debugMenuItem = new MenuItem(L("menu_debug_log"), OnToggleDebug);
+            debugMenuItem.Checked = debugEnabled;
+
+            historyMenuItem = new MenuItem(L("menu_history"), OnToggleHistory);
+            historyMenuItem.Checked = historyEnabled;
+
+            thresholdMenuItem = new MenuItem("", OnSetThreshold);
+            pollIntervalMenuItem = new MenuItem("", OnSetPollInterval);
+            RefreshValueMenuLabels();
+
+            languageMenuItem = new MenuItem(L("menu_language"), OnToggleLanguage);
+
+            return new ContextMenu(new MenuItem[] {
+                new MenuItem(L("menu_check_now"), OnForceCheck),
+                new MenuItem(L("menu_set_alias"), OnSetAlias),
+                thresholdMenuItem,
+                pollIntervalMenuItem,
+                showVoltageMenuItem,
+                debugMenuItem,
+                historyMenuItem,
+                languageMenuItem,
+                new MenuItem(L("menu_about"), OnAbout),
+                new MenuItem(L("menu_exit"), OnExit)
+            });
+        }
+
+        // 在中/英之间切换界面语言，持久化并重建整份菜单使文案立即更新
+        private void OnToggleLanguage(object sender, EventArgs e)
+        {
+            language = (language == "en") ? "zh" : "en";
+            SaveConfig();
+            trayIcon.ContextMenu = BuildContextMenu();
+            ProcessNotificationsAndUI(); // 浮窗文案也随之刷新
+        }
+
+        private void OnSetThreshold(object sender, EventArgs e)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                string input = ShowInputDialog(
+                    L("threshold_prompt"),
+                    L("threshold_title"),
+                    lowBatteryThreshold.ToString(),
+                    L("btn_ok"), L("btn_cancel"));
+
+                if (input == null) return; // 用户取消
+
+                int value;
+                if (!int.TryParse(input.Trim(), out value) || value < 1 || value > 99)
+                {
+                    MessageBox.Show(L("threshold_invalid"), L("threshold_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                lowBatteryThreshold = value;
+                // 阈值变更后，重置各设备的已通知标志，使其在新阈值下能重新评估并报警
+                foreach (var dev in activeDevices) dev.LowBatteryNotified = false;
+                SaveConfig();
+                RefreshValueMenuLabels(); // 同步菜单上显示的当前值
+                ProcessNotificationsAndUI(); // 立即按新阈值刷新
+            }));
+        }
+
+        private void OnSetPollInterval(object sender, EventArgs e)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                string input = ShowInputDialog(
+                    L("interval_prompt"),
+                    L("interval_title"),
+                    pollIntervalSec.ToString(),
+                    L("btn_ok"), L("btn_cancel"));
+
+                if (input == null) return; // 用户取消
+
+                int value;
+                if (!int.TryParse(input.Trim(), out value) || value < 5 || value > 3600)
+                {
+                    MessageBox.Show(L("interval_invalid"), L("interval_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                pollIntervalSec = value;
+                SaveConfig();
+                RefreshValueMenuLabels(); // 同步菜单上显示的当前值
+                // 立即用新间隔重置定时器：1 秒后先跑一次，之后按新周期轮询
+                if (monitorTimer != null)
+                {
+                    monitorTimer.Change(1000, pollIntervalSec * 1000);
+                }
+            }));
+        }
+
+        private void OnSetAlias(object sender, EventArgs e)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                if (activeDevices.Count == 0)
+                {
+                    MessageBox.Show(L("alias_none_body"), L("alias_none_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                foreach (var dev in activeDevices)
+                {
+                    // 别名直接存进该设备在 probeCache 里的条目 (按短标签定位)
+                    ProbeInfo info;
+                    if (string.IsNullOrEmpty(dev.Tag) || !probeCache.TryGetValue(dev.Tag, out info))
+                    {
+                        continue; // 未记入缓存的设备 (理论上不会发生)，跳过
+                    }
+
+                    string input = ShowInputDialog(
+                        L("alias_prompt", dev.FullName),
+                        L("alias_none_title"),
+                        info.Alias ?? "",
+                        L("btn_ok"), L("btn_cancel"));
+
+                    if (input == null) continue; // 用户取消
+
+                    input = input.Trim();
+                    info.Alias = input.Length == 0 ? null : input;
+                    dev.DeviceName = DisplayNameOf(info);
+                }
+
+                SaveConfig();
+                ProcessNotificationsAndUI(); // 立即刷新托盘显示
+            }));
+        }
+
+        // 轻量级输入对话框 (WinForms 无内置 InputBox，手搓一个)。
+        // static 方法取不到实例的 L()，故按钮文案由调用方传入。
+        private static string ShowInputDialog(string prompt, string title, string defaultValue, string okText, string cancelText)
+        {
+            Form form = new Form();
+            Label label = new Label();
+            TextBox textBox = new TextBox();
+            Button okButton = new Button();
+            Button cancelButton = new Button();
+
+            form.Text = title;
+            form.FormBorderStyle = FormBorderStyle.FixedDialog;
+            form.StartPosition = FormStartPosition.CenterScreen;
+            form.MinimizeBox = false;
+            form.MaximizeBox = false;
+            form.ClientSize = new Size(380, 140);
+
+            label.SetBounds(12, 12, 356, 60);
+            label.Text = prompt;
+            label.AutoSize = false;
+
+            textBox.SetBounds(12, 78, 356, 24);
+            textBox.Text = defaultValue;
+
+            okButton.SetBounds(200, 108, 80, 26);
+            okButton.Text = okText;
+            okButton.DialogResult = DialogResult.OK;
+
+            cancelButton.SetBounds(288, 108, 80, 26);
+            cancelButton.Text = cancelText;
+            cancelButton.DialogResult = DialogResult.Cancel;
+
+            form.Controls.Add(label);
+            form.Controls.Add(textBox);
+            form.Controls.Add(okButton);
+            form.Controls.Add(cancelButton);
+            form.AcceptButton = okButton;
+            form.CancelButton = cancelButton;
+
+            DialogResult result = form.ShowDialog();
+            string value = textBox.Text;
+            form.Dispose();
+
+            return result == DialogResult.OK ? value : null;
+        }
+
+        // ==========================================
+        // --- 罗技电压映射算法 ---
+        // ==========================================
+        static int MapVoltageToSoc(int voltage)
+        {
+            int[] voltages = new int[] {
+                4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075,
+                4067, 4059, 4051, 4043, 4035, 4027, 4019, 4011, 4003, 3997,
+                3989, 3983, 3976, 3969, 3961, 3955, 3949, 3942, 3935, 3929,
+                3922, 3916, 3909, 3902, 3896, 3890, 3883, 3877, 3870, 3865,
+                3859, 3853, 3848, 3842, 3837, 3833, 3828, 3824, 3819, 3815,
+                3811, 3808, 3804, 3800, 3797, 3793, 3790, 3787, 3784, 3781,
+                3778, 3775, 3772, 3770, 3767, 3764, 3762, 3759, 3757, 3754,
+                3751, 3748, 3744, 3741, 3737, 3734, 3730, 3726, 3724, 3720,
+                3717, 3714, 3710, 3706, 3702, 3697, 3693, 3688, 3683, 3677,
+                3671, 3666, 3662, 3658, 3654, 3646, 3633, 3612, 3579, 3537
+            };
+
+            for (int i = 0; i < voltages.Length; i++)
+            {
+                if (voltage > voltages[i])
+                {
+                    return voltages.Length - i;
+                }
+            }
+            return 0;
+        }
+    }
+}

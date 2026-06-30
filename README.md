@@ -1,0 +1,224 @@
+# LogitechBatteryMonitor
+
+English | [中文](#中文)
+
+A tiny, native Windows system-tray tool that monitors the battery level of wireless Logitech devices (headsets, mice, etc.) over the HID++ protocol — no Logitech G HUB, no background bloat. Single `.exe`, ~40 KB, ~3 MB RAM.
+
+## Features
+
+- **System-tray battery monitor** — live battery icon that adapts to the most urgent (lowest, discharging) device.
+- **Multi-device** — tracks several Logitech devices at once (e.g. a headset and a mouse) and shows them together in the tray tooltip.
+- **First-connect notification** — a balloon pops when a device is detected.
+- **Low-battery alert** — a balloon warns when a discharging device drops to or below your threshold.
+- **Charging detection** — the icon and tooltip reflect charging vs. discharging state.
+- **Remembered device locations** — the first successful probe of a device's port/channel/feature is persisted to `config.json`; on later runs (and restarts) the battery is read directly from the remembered location, with no re-probing. A sleeping device is still remembered — it reads back automatically once it wakes.
+- **Configurable** — low-battery threshold, poll interval, voltage display, and UI language are all adjustable from the tray menu.
+- **Bilingual UI** — English / 中文, follows the system locale by default and can be switched at runtime.
+- **Aliases** — give any device a custom display name.
+- **Battery history log** *(opt-in, off by default)* — when enabled, every poll appends a row to `battery_history.csv` (timestamp, name, model, percent, voltage, charging state) so you can track usage and battery curves over time. Open it in Excel.
+
+## Requirements
+
+- Windows with .NET Framework 4.x (preinstalled on Windows 10/11).
+- A Logitech wireless device on a Lightspeed / Unifying / Bolt receiver, or a directly-connected wireless device.
+
+## Build
+
+The project is a single source file compiled with the .NET Framework C# compiler that ships with Windows:
+
+```powershell
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:LogitechBatteryMonitor.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll LogitechBatteryMonitor.cs
+```
+
+Run the produced `LogitechBatteryMonitor.exe`. It lives entirely in the system tray.
+
+> Note: `System.Web.Extensions.dll` is required for `config.json` (de)serialization.
+
+## Configuration
+
+Settings live in `config.json` next to the executable. It is created automatically on first run. You can edit it by hand or use the tray menu.
+
+```json
+{
+  "showVoltage": false,
+  "lowBatteryThreshold": 20,
+  "debugEnabled": false,
+  "historyEnabled": false,
+  "pollIntervalSec": 60,
+  "language": "en",
+  "devices": {
+    "pid_c539 mi_02 col02": {
+      "FeatureId": "0x1001",
+      "FeatureIndex": 6,
+      "DeviceIndex": 1,
+      "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
+      "Alias": "G903"
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `showVoltage` | Show voltage (mV) in the tray tooltip (voltage-type features only). |
+| `lowBatteryThreshold` | Low-battery alert level, integer 1–99 (%). |
+| `debugEnabled` | Write `battery_debug.txt`. Off by default; turn on only to troubleshoot. |
+| `historyEnabled` | Write `battery_history.csv` (one row per poll). Off by default. |
+| `pollIntervalSec` | Battery poll interval, integer 5–3600 (seconds). |
+| `language` | `en` or `zh`. Defaults to the system locale if absent. |
+| `devices` | Remembered device locations (port/channel/feature) and per-device aliases. Written automatically. |
+
+The `devices` keys are short interface tags like `pid_c539 mi_02 col02`:
+- `pid_xxxx` — the USB Product ID (the receiver, for wireless devices).
+- `mi_xx` — the USB interface number (the vendor/HID++ interface).
+- `colxx` — the HID top-level collection number (the actual control endpoint).
+
+## Debugging
+
+If a device isn't detected, enable **Debug Log** from the tray menu (or set `"debugEnabled": true`). A `battery_debug.txt` is written next to the executable, accumulating across runs (auto-trimmed past ~2 MB). Each enumeration is logged as a tree, one interface per line, with round-trip latency for each probe.
+
+## Battery History
+
+Enable **Battery History Log** from the tray menu (or set `"historyEnabled": true`). Off by default. When on, every poll appends one row per device to `battery_history.csv` next to the executable, so you can chart usage time against battery level over days. The file is UTF-8 with a BOM (opens cleanly in Excel) and accumulates indefinitely (not trimmed).
+
+```csv
+timestamp,name,model,percent,voltage_mV,status
+2026-06-30 08:01:12,G903,G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO,90,3900,Discharging
+```
+
+| Column | Meaning |
+|---|---|
+| `timestamp` | Local time of the sample (`yyyy-MM-dd HH:mm:ss`). |
+| `name` | Display name (alias if set, else model name). |
+| `model` | Full model name reported by the device. |
+| `percent` | Battery percentage (0–100). |
+| `voltage_mV` | Voltage in mV for voltage-type features; `0` for percentage-type devices. |
+| `status` | `Charging` or `Discharging`. |
+
+## Acknowledgements
+
+This tool stands on the shoulders of the **[g-web](../demo)** project, whose WebHID implementation reverse-engineered and validated the Logitech HID++ battery protocol — the feature codes (`0x1F20` / `0x1004` / `0x1001` / `0x1000`), the voltage→percentage mapping, the device-name (`0x0005`) and device-info (`0x0003`) features, and the receiver child-device model. This native port would not exist without that groundwork. Thank you, g-web.
+
+## License
+
+Licensed under the **GNU General Public License v2.0** (GPL-2.0). See [LICENSE](./LICENSE).
+
+This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed; as required by the GPL's copyleft terms, this port is released under the same license. You are free to use, study, modify, and redistribute it, including commercially, provided derivative works remain under GPL-2.0 and the source is made available.
+
+---
+
+<a name="中文"></a>
+# LogitechBatteryMonitor（中文）
+
+[English](#logitechbatterymonitor) | 中文
+
+一个极轻量的 Windows 原生系统托盘小工具，通过 HID++ 协议监控罗技无线设备（耳机、鼠标等）的电量——不需要 Logitech G HUB，不在后台堆资源。单个 `.exe`，约 40 KB，内存占用约 3 MB。
+
+## 功能
+
+- **托盘电量监控** —— 动态电池图标，自适应展示当前最吃紧（电量最低、放电中）的那台设备。
+- **多设备** —— 同时跟踪多台罗技设备（如耳机 + 鼠标），在托盘悬浮提示里并列展示。
+- **首次连接通知** —— 检测到设备时弹出气泡。
+- **低电量预警** —— 放电设备电量跌到阈值及以下时弹气泡提醒。
+- **充放电识别** —— 图标与提示会区分充电 / 放电状态。
+- **记住设备位置** —— 首次成功探测到的端口 / 通道 / 特征会持久化到 `config.json`；之后（含重启）直接按记录的位置读电量，不再重复探测。设备休眠也会记着——唤醒后自动读上。
+- **可配置** —— 低电量阈值、轮询间隔、电压显示、界面语言，都能在托盘菜单里调。
+- **电量历史记录** —— 可选开关（默认关闭）。开启后每次轮询把各设备的时间、电量%、电压、充放电状态追加到 `battery_history.csv`，便于长期统计使用与续航。
+- **双语界面** —— 中文 / English，默认跟随系统区域，可在运行时切换。
+- **别名** —— 给任意设备起一个自定义显示名。
+
+## 运行要求
+
+- Windows，带 .NET Framework 4.x（Win10/11 自带）。
+- 一台通过 Lightspeed / 优联(Unifying) / Bolt 接收器连接的罗技无线设备，或直连的无线设备。
+
+## 编译
+
+本项目是单个源文件，用 Windows 自带的 .NET Framework C# 编译器编译：
+
+```powershell
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:LogitechBatteryMonitor.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll LogitechBatteryMonitor.cs
+```
+
+运行生成的 `LogitechBatteryMonitor.exe`，程序完全驻留在系统托盘。
+
+> 注意：`config.json` 的序列化依赖 `System.Web.Extensions.dll`，编译时必须引用。
+
+## 配置
+
+配置保存在 exe 同目录的 `config.json`，首次运行自动生成。可手动编辑，也可通过托盘菜单修改。
+
+```json
+{
+  "showVoltage": false,
+  "lowBatteryThreshold": 20,
+  "debugEnabled": false,
+  "historyEnabled": false,
+  "pollIntervalSec": 60,
+  "language": "zh",
+  "devices": {
+    "pid_c539 mi_02 col02": {
+      "FeatureId": "0x1001",
+      "FeatureIndex": 6,
+      "DeviceIndex": 1,
+      "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
+      "Alias": "G903"
+    }
+  }
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `showVoltage` | 托盘提示里显示电压 (mV)（仅电压型特征有数据）。 |
+| `lowBatteryThreshold` | 低电量报警阈值，整数 1–99（%）。 |
+| `debugEnabled` | 是否写 `battery_debug.txt`。默认关闭，排障时再开。 |
+| `historyEnabled` | 是否写 `battery_history.csv`（每轮采样一行）。默认关闭。 |
+| `pollIntervalSec` | 电量轮询间隔，整数 5–3600（秒）。 |
+| `language` | `zh` 或 `en`。缺省时跟随系统区域。 |
+| `devices` | 记住的设备位置（端口/通道/特征）与各设备别名，自动写入。 |
+
+`devices` 的键是简短的接口标识，如 `pid_c539 mi_02 col02`：
+- `pid_xxxx` —— USB 产品 ID（无线设备指的是接收器）。
+- `mi_xx` —— USB 接口号（厂商私有 / HID++ 接口）。
+- `colxx` —— HID 顶层集合号（真正的控制端点）。
+
+## 排障
+
+设备识别不出来时，在托盘菜单开启 **调试日志**（或设 `"debugEnabled": true`）。exe 同目录会写出 `battery_debug.txt`，跨启动累积（超过约 2 MB 自动截断）。每轮枚举以树状记录，一个接口一行，并标出每次探测的往返延迟。
+
+## 电量历史
+
+在托盘菜单开启 **电量历史记录**（或设 `"historyEnabled": true`），程序会把每轮采样追加到 exe 同目录的 `battery_history.csv`。默认关闭。每台已连接设备每轮一行：
+
+```csv
+timestamp,name,model,percent,voltage_mV,status
+2026-06-30 08:01:12,G933,Logitech G933 Gaming Wireless Headset,90,3900,Discharging
+```
+
+| 列 | 含义 |
+|---|---|
+| `timestamp` | 采样时刻 `YYYY-MM-DD HH:mm:ss`。 |
+| `name` | 显示名（别名，无别名则型号名）。 |
+| `model` | 完整型号名。 |
+| `percent` | 电量百分比 0–100。 |
+| `voltage_mV` | 电压（mV）；百分比型设备为 0。 |
+| `status` | `Charging` 或 `Discharging`。 |
+
+文件以 UTF-8 BOM 写入，Excel 可直接打开且中文不乱码。它会一直累积（不自动截断），便于长期记录使用时间与电量曲线。
+
+## 致谢
+
+本工具站在 **[g-web](../demo)** 项目的肩膀上。正是它的 WebHID 实现逆向并验证了罗技 HID++ 电量协议——特征码（`0x1F20` / `0x1004` / `0x1001` / `0x1000`）、电压→百分比映射表、设备名（`0x0005`）与设备信息（`0x0003`）特征、以及接收器子设备模型。没有那份前期工作，就没有这个原生移植版。感谢 g-web。
+
+## 许可
+
+本项目以 **GNU General Public License v2.0 (GPL-2.0)** 发布。
+
+之所以选 GPL v2，是因为本工具的 HID++ 电量协议实现衍生自 **[g-web](../demo)** 项目，而后者采用 GPL v2 许可。按 GPL 的 copyleft 要求，衍生作品须沿用相同许可，因此本项目同样为 GPL v2。
+
+这意味着你可以自由使用、修改、分发本程序（包括商业用途），但分发衍生版本时必须同样以 GPL v2 开源并保留版权声明。完整条款见同目录的 `LICENSE` 文件，或 <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>。
+
+Copyright (C) 2026 LogitechBatteryMonitor contributors.
+
+本工具非罗技官方产品，Logitech、G933、G903 等为其各自所有者的商标。使用风险自负。

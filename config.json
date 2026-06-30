@@ -1,0 +1,24 @@
+{
+  "showVoltage": true,
+  "lowBatteryThreshold": 20,
+  "debugEnabled": true,
+  "pollIntervalSec": 5,
+  "language": "zh",
+  "devices": {
+    "pid_0a5b mi_03 col03": {
+      "FeatureId": "0x1F20",
+      "FeatureIndex": 8,
+      "DeviceIndex": 255,
+      "FullName": "Logitech G933 Gaming Wireless Headset",
+      "Alias": "G933"
+    },
+    "pid_c539 mi_02 col02": {
+      "FeatureId": "0x1001",
+      "FeatureIndex": 6,
+      "DeviceIndex": 1,
+      "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
+      "Alias": "G903"
+    }
+  },
+  "historyEnabled": true
+}
