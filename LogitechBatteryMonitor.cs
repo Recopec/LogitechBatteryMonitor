@@ -10,7 +10,7 @@ namespace LogitechBatteryMonitor
     class Program : ApplicationContext
     {
         // 应用版本号。单一来源：关于框等处统一引用，发版时只改这一处。
-        const string APP_VERSION = "1.0.0";
+        const string APP_VERSION = "1.1.0";
 
         // ==========================================
         // --- Win32 P/Invoke 声明 ---
@@ -288,8 +288,8 @@ namespace LogitechBatteryMonitor
             // 关于
             { "about_title", new[] { "关于", "About" } },
             { "about_body",  new[] {
-                "LogitechBatteryMonitor v{0}\n\n- 体积：~40 KB 原生编译\n- 协议：罗技 HID++ 2.0\n- 功能：纯后台运行、动态电池图标、连接弹窗、低电量提醒\n- 多设备、别名、可配置阈值与轮询间隔、中英双语\n\n协议实现参考开源项目 g-web，特此致谢。",
-                "LogitechBatteryMonitor v{0}\n\n- Size: ~40 KB native build\n- Protocol: Logitech HID++ 2.0\n- Features: background service, dynamic battery icon, connect popup, low-battery alert\n- Multi-device, aliases, configurable threshold & poll interval, EN/中文\n\nProtocol implementation derived from the open-source g-web project. Many thanks." } },
+                "LogitechBatteryMonitor v{0}\n\n- 体积：~45 KB 原生编译\n- 协议：罗技 HID++ 2.0 与 Centurion (PRO X 2 等)\n- 功能：纯后台运行、动态电池图标、连接/重连弹窗、低电量提醒\n- 多设备、别名、可配置阈值与轮询间隔、中英双语\n\n协议实现参考开源项目 g-web 与 HeadsetControl，特此致谢。",
+                "LogitechBatteryMonitor v{0}\n\n- Size: ~45 KB native build\n- Protocol: Logitech HID++ 2.0 and Centurion (PRO X 2, etc.)\n- Features: background service, dynamic battery icon, connect/reconnect popup, low-battery alert\n- Multi-device, aliases, configurable threshold & poll interval, EN/中文\n\nProtocol implementation derived from the open-source g-web and HeadsetControl projects. Many thanks." } },
         };
 
         // 取当前语言的文案；支持 string.Format 占位符。键缺失时回退键名本身，便于发现遗漏。

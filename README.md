@@ -2,25 +2,38 @@
 
 English | [中文](#中文)
 
-A tiny, native Windows system-tray tool that monitors the battery level of wireless Logitech devices (headsets, mice, etc.) over the HID++ protocol — no Logitech G HUB, no background bloat. Single `.exe`, ~40 KB, ~3 MB RAM.
+A tiny, native Windows system-tray tool that monitors the battery level of wireless Logitech devices (headsets, mice, etc.) over the HID++ protocol — no Logitech G HUB, no background bloat. Single `.exe`, ~45 KB, ~3 MB RAM.
+
+Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are supported through Logitech's vendor-specific *Centurion* protocol — the same channel G HUB uses — so their battery percentage shows up too.
 
 ## Features
 
 - **System-tray battery monitor** — live battery icon that adapts to the most urgent (lowest, discharging) device.
 - **Multi-device** — tracks several Logitech devices at once (e.g. a headset and a mouse) and shows them together in the tray tooltip.
 - **First-connect notification** — a balloon pops when a device is detected.
+- **Reconnect notification** — a balloon pops when a device comes back after being disconnected (e.g. powered off then on).
 - **Low-battery alert** — a balloon warns when a discharging device drops to or below your threshold.
 - **Charging detection** — the icon and tooltip reflect charging vs. discharging state.
 - **Remembered device locations** — the first successful probe of a device's port/channel/feature is persisted to `config.json`; on later runs (and restarts) the battery is read directly from the remembered location, with no re-probing. A sleeping device is still remembered — it reads back automatically once it wakes.
 - **Configurable** — low-battery threshold, poll interval, voltage display, and UI language are all adjustable from the tray menu.
 - **Bilingual UI** — English / 中文, follows the system locale by default and can be switched at runtime.
 - **Aliases** — give any device a custom display name.
-- **Battery history log** *(opt-in, off by default)* — when enabled, every poll appends a row to `battery_history.csv` (timestamp, name, model, percent, voltage, charging state) so you can track usage and battery curves over time. Open it in Excel.
+- **Battery history log** *(opt-in, off by default)* — when enabled, every poll appends a row to `battery_history.csv` (timestamp, name, percent, voltage, charging state) so you can track usage and battery curves over time. Open it in Excel.
 
 ## Requirements
 
 - Windows with .NET Framework 4.x (preinstalled on Windows 10/11).
 - A Logitech wireless device on a Lightspeed / Unifying / Bolt receiver, or a directly-connected wireless device.
+
+## Tested devices
+
+These have been verified to report battery on real hardware. Other Logitech HID++ devices very likely work too — this is just what's been confirmed.
+
+| Device | Connection | Protocol |
+|---|---|---|
+| G933 Gaming Wireless Headset | Lightspeed receiver | HID++ `0x1F20` (voltage) |
+| G903 LIGHTSPEED Wireless Mouse w/ HERO | Lightspeed receiver | HID++ `0x1001` (voltage) |
+| PRO X 2 LIGHTSPEED Headset | Lightspeed receiver | Centurion (vendor-specific) |
 
 ## Build
 
@@ -99,6 +112,8 @@ timestamp,name,model,percent,voltage_mV,status
 
 This tool stands on the shoulders of the **[g-web](../demo)** project, whose WebHID implementation reverse-engineered and validated the Logitech HID++ battery protocol — the feature codes (`0x1F20` / `0x1004` / `0x1001` / `0x1000`), the voltage→percentage mapping, the device-name (`0x0005`) and device-info (`0x0003`) features, and the receiver child-device model. This native port would not exist without that groundwork. Thank you, g-web.
 
+The **G PRO X 2 LIGHTSPEED** support — Logitech's vendor-specific *Centurion* protocol (battery request/response frame layout, report ID `0x51`) — was derived from the open-source **[HeadsetControl](https://github.com/Sapd/HeadsetControl)** project (GPL-2.0). Thank you, HeadsetControl.
+
 ## License
 
 Licensed under the **GNU General Public License v2.0** (GPL-2.0). See [LICENSE](./LICENSE).
@@ -112,13 +127,16 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 
 [English](#logitechbatterymonitor) | 中文
 
-一个极轻量的 Windows 原生系统托盘小工具，通过 HID++ 协议监控罗技无线设备（耳机、鼠标等）的电量——不需要 Logitech G HUB，不在后台堆资源。单个 `.exe`，约 40 KB，内存占用约 3 MB。
+一个极轻量的 Windows 原生系统托盘小工具，通过 HID++ 协议监控罗技无线设备（耳机、鼠标等）的电量——不需要 Logitech G HUB，不在后台堆资源。单个 `.exe`，约 45 KB，内存占用约 3 MB。
+
+对于不走 HID++ 的较新耳机（如 **G PRO X 2 LIGHTSPEED**），通过罗技私有的 *Centurion* 协议读取——也就是 G HUB 用的同一条通道——所以它们的电量百分比同样能显示。
 
 ## 功能
 
 - **托盘电量监控** —— 动态电池图标，自适应展示当前最吃紧（电量最低、放电中）的那台设备。
 - **多设备** —— 同时跟踪多台罗技设备（如耳机 + 鼠标），在托盘悬浮提示里并列展示。
 - **首次连接通知** —— 检测到设备时弹出气泡。
+- **重连通知** —— 设备断开后重新连上（如关机再开机）时弹出气泡。
 - **低电量预警** —— 放电设备电量跌到阈值及以下时弹气泡提醒。
 - **充放电识别** —— 图标与提示会区分充电 / 放电状态。
 - **记住设备位置** —— 首次成功探测到的端口 / 通道 / 特征会持久化到 `config.json`；之后（含重启）直接按记录的位置读电量，不再重复探测。设备休眠也会记着——唤醒后自动读上。
@@ -131,6 +149,18 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 
 - Windows，带 .NET Framework 4.x（Win10/11 自带）。
 - 一台通过 Lightspeed / 优联(Unifying) / Bolt 接收器连接的罗技无线设备，或直连的无线设备。
+
+## 已验证设备
+
+下列设备在实机上测试通过，确认能读到电量。其它走相同协议（HID++ 或 Centurion）的罗技设备大概率也能用，但未经实测。
+
+| 设备 | 类型 | 协议 |
+|---|---|---|
+| Logitech G933 | 无线耳机 | HID++ `0x1F20`（电压型） |
+| Logitech G903 LIGHTSPEED | 无线鼠标 | HID++ `0x1001`（电压型） |
+| Logitech G PRO X 2 LIGHTSPEED | 无线耳机 | Centurion（厂商私有，仅百分比） |
+
+欢迎反馈你测试过的设备，以扩充此列表。
 
 ## 编译
 
@@ -192,15 +222,14 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:Logi
 在托盘菜单开启 **电量历史记录**（或设 `"historyEnabled": true`），程序会把每轮采样追加到 exe 同目录的 `battery_history.csv`。默认关闭。每台已连接设备每轮一行：
 
 ```csv
-timestamp,name,model,percent,voltage_mV,status
-2026-06-30 08:01:12,G933,Logitech G933 Gaming Wireless Headset,90,3900,Discharging
+timestamp,name,percent,voltage_mV,status
+2026-06-30 08:01:12,G933,90,3900,Discharging
 ```
 
 | 列 | 含义 |
 |---|---|
 | `timestamp` | 采样时刻 `YYYY-MM-DD HH:mm:ss`。 |
 | `name` | 显示名（别名，无别名则型号名）。 |
-| `model` | 完整型号名。 |
 | `percent` | 电量百分比 0–100。 |
 | `voltage_mV` | 电压（mV）；百分比型设备为 0。 |
 | `status` | `Charging` 或 `Discharging`。 |
@@ -210,6 +239,8 @@ timestamp,name,model,percent,voltage_mV,status
 ## 致谢
 
 本工具站在 **[g-web](../demo)** 项目的肩膀上。正是它的 WebHID 实现逆向并验证了罗技 HID++ 电量协议——特征码（`0x1F20` / `0x1004` / `0x1001` / `0x1000`）、电压→百分比映射表、设备名（`0x0005`）与设备信息（`0x0003`）特征、以及接收器子设备模型。没有那份前期工作，就没有这个原生移植版。感谢 g-web。
+
+**G PRO X 2 LIGHTSPEED** 的支持——罗技私有的 *Centurion* 协议（电量请求/响应帧格式、报告 ID `0x51`）——复刻自开源项目 **[HeadsetControl](https://github.com/Sapd/HeadsetControl)**（GPL-2.0）。感谢 HeadsetControl。
 
 ## 许可
 
