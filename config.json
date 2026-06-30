@@ -1,9 +1,9 @@
 {
-  "showVoltage": true,
-  "lowBatteryThreshold": 20,
+  "showVoltage": false,
+  "lowBatteryThreshold": 10,
   "debugEnabled": true,
   "historyEnabled": true,
-  "pollIntervalSec": 60,
+  "pollIntervalSec": 10,
   "language": "zh",
   "devices": {
     "pid_0a5b mi_03 col03": {

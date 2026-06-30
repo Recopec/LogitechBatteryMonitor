@@ -383,10 +383,12 @@ namespace LogitechBatteryMonitor
                     scan.InitialNotified = existing.InitialNotified;
                     scan.LowBatteryNotified = existing.LowBatteryNotified;
                     scan.FailCount = existing.FailCount;
-                    // 断连状态需跨轮延续：上一轮确认的断连状态、连续断连计数都从 existing 继承，
-                    // 才能做去抖确认与“断连→恢复”跳变检测
+                    // 断连状态需跨轮延续：上一轮确认的断连状态、连续断连计数、以及“曾断连”标志
+                    // 都从 existing 继承。WasDisconnected 必须继承——否则每轮 new 的 scan 都把它重置为
+                    // false，导致“断连→恢复”跳变在恢复那一轮检测不到，重连提示不弹 (关机→开机场景)。
                     scan.Disconnected = existing.Disconnected;
                     scan.DisconnectStreak = existing.DisconnectStreak;
+                    scan.WasDisconnected = existing.WasDisconnected;
                 }
 
                 // 读写采样
@@ -401,6 +403,15 @@ namespace LogitechBatteryMonitor
                     {
                         scan.DisconnectStreak++;
                         scan.Disconnected = scan.DisconnectStreak >= DisconnectConfirmRounds;
+
+                        // 尚未确认断连 (单帧脏读) 期间：不采信本帧的失效 0%/脏电压，
+                        // 沿用上一轮的有效读数，避免脏读那一帧触发“0% 低电量”误报、闪烁与污染历史。
+                        if (!scan.Disconnected && existing != null)
+                        {
+                            scan.Soc = existing.Soc;
+                            scan.Voltage = existing.Voltage;
+                            scan.IsCharging = existing.IsCharging;
+                        }
                     }
                     else
                     {
@@ -443,8 +454,11 @@ namespace LogitechBatteryMonitor
             get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery_history.csv"); }
         }
 
+        // 当前电量历史 CSV 的表头 (列格式)。改列时改这里，旧文件会被自动归档迁移。
+        private const string HistoryCsvHeader = "timestamp,name,percent,voltage_mV,status";
+
         // 把本轮采样追加到 battery_history.csv。每台设备一行：
-        // 时间, 显示名, 型号名, 电量%, 电压mV, 状态(Charging/Discharging)。
+        // 时间, 显示名, 电量%, 电压mV, 状态(Charging/Discharging)。
         // 文件不存在时先写 UTF-8 BOM + 表头 (BOM 让 Excel 正确识别中文)。仅 historyEnabled 时调用。
         private void AppendBatteryHistory(List<LogiDevice> devices)
         {
@@ -452,11 +466,33 @@ namespace LogitechBatteryMonitor
             try
             {
                 string path = HistoryFilePath;
+
+                // 表头兼容：若已存在的 CSV 首行与当前列格式不一致 (旧版本写的、列数不同)，
+                // 直接追加会造成列错位。把旧文件改名归档 (battery_history.<时间戳>.old.csv)，
+                // 随后按新格式重建，避免新旧列混在同一文件里。
+                if (System.IO.File.Exists(path) && !HistoryHeaderMatches(path))
+                {
+                    string archive = System.IO.Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory,
+                        "battery_history." + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".old.csv");
+                    try
+                    {
+                        System.IO.File.Move(path, archive);
+                        LogDebug("电量历史表头已变更，旧文件归档为 " + System.IO.Path.GetFileName(archive));
+                    }
+                    catch (Exception mex)
+                    {
+                        // 归档失败 (如旧文件被占用)：不强行追加错位数据，本轮跳过写历史
+                        LogDebug("旧电量历史归档失败，本轮跳过写入: " + mex.Message);
+                        return;
+                    }
+                }
+
                 bool isNew = !System.IO.File.Exists(path);
                 var sb = new System.Text.StringBuilder();
                 if (isNew)
                 {
-                    sb.Append("timestamp,name,model,percent,voltage_mV,status\r\n");
+                    sb.Append(HistoryCsvHeader).Append("\r\n");
                 }
                 string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 foreach (var dev in devices)
@@ -464,7 +500,6 @@ namespace LogitechBatteryMonitor
                     if (dev.Disconnected) continue; // 断连设备的失效 0%/电压不写入历史，避免污染标定曲线
                     sb.Append(now).Append(',')
                       .Append(CsvField(dev.DeviceName)).Append(',')
-                      .Append(CsvField(dev.FullName)).Append(',')
                       .Append(dev.Soc).Append(',')
                       .Append(dev.Voltage).Append(',')
                       .Append(dev.IsCharging ? "Charging" : "Discharging")
@@ -483,6 +518,27 @@ namespace LogitechBatteryMonitor
             catch (Exception ex)
             {
                 LogDebug("写入电量历史失败: " + ex.Message);
+            }
+        }
+
+        // 读取已存在 CSV 的首行，判断是否与当前表头一致 (忽略可能的 UTF-8 BOM 与首尾空白)。
+        // 读失败时保守返回 true (不触发归档，避免误删用户数据)。
+        private static bool HistoryHeaderMatches(string path)
+        {
+            try
+            {
+                string first;
+                using (var sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true))
+                {
+                    first = sr.ReadLine();
+                }
+                if (first == null) return true; // 空文件，按新文件处理即可，不归档
+                first = first.TrimStart('﻿').Trim();
+                return string.Equals(first, HistoryCsvHeader, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true; // 读不出来就不归档，保守起见
             }
         }
 
@@ -1924,8 +1980,10 @@ namespace LogitechBatteryMonitor
                 }
             }
 
-            // 设备会先回 ACK / 电源事件包，需多读几帧才到电量响应包
-            for (int attempt = 0; attempt < 6; attempt++)
+            // 设备会先回 ACK / 电源事件包，需多读几帧才到电量响应包。
+            // 上限对齐 HeadsetControl 的 POLL_ATTEMPTS=8：Centurion 是持续吐遥测的通道，
+            // 设备正推送其它事件时，6 帧内可能读不到电量包而误判采样失败，放宽到 8 帧更鲁棒。
+            for (int attempt = 0; attempt < 8; attempt++)
             {
                 byte[] resp = ReadCenturionFrame(handle);
                 if (resp == null) continue;
@@ -1970,7 +2028,8 @@ namespace LogitechBatteryMonitor
             });
             bool ok = ReadFile(handle, readBuf, (uint)CENTURION_FRAME, out read, IntPtr.Zero);
             completed = true;
-            if (ok && read >= 1) return readBuf;
+            // 最短的有效 Centurion 帧 (关机包) 也要 7 字节；不足 7 字节是残帧/噪声，丢弃以免白耗一次 attempt
+            if (ok && read >= 7) return readBuf;
 
             byte[] inBuf = new byte[CENTURION_FRAME];
             inBuf[0] = CENTURION_REPORT_ID;

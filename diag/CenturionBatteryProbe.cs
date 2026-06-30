@@ -176,7 +176,7 @@ namespace LogiDiag
                 {
                     byte[] resp = ReadOne(h);
                     if (resp == null) { Out("    [读 " + attempt + "] 无回包"); continue; }
-                    Out("    [读 " + attempt + "] " + Hex(resp, 16));
+                    Out("    [读 " + attempt + "] " + Hex(resp, 64));
 
                     if (resp.Length >= 7 && resp[0] == 0x51 && resp[1] == 0x05 && resp[6] == 0x00)
                     { Out("      => 关机/未连接包"); continue; }
