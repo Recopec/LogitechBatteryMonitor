@@ -3,3 +3,6 @@ battery_debug.txt
 battery_history.csv
 *.txt
 *.csv
+
+# Build artifacts from diagnostic probes (source .cs kept, compiled .exe ignored)
+diag/*.exe

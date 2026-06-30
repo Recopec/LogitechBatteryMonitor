@@ -57,6 +57,14 @@ namespace LogitechBatteryMonitor
         [DllImport("hid.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool HidD_GetProductString(IntPtr hidDeviceObject, [Out] System.Text.StringBuilder buffer, uint bufferLength);
 
+        // 经 IOCTL 通道收发 report (区别于 WriteFile/ReadFile 走的 read/write 管道)。
+        // 某些罗技厂商端点 (如 PRO X 2 的 0xFF13) 拒绝 WriteFile (err=1/87)，但接受 HidD_SetOutputReport。
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_SetOutputReport(IntPtr hidDeviceObject, byte[] reportBuffer, uint reportBufferLength);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_GetInputReport(IntPtr hidDeviceObject, byte[] reportBuffer, uint reportBufferLength);
+
         // 用于释放 bmp.GetHicon() 创建的非托管 HICON 句柄。Icon.FromHandle 不拥有该句柄，
         // 不手动销毁会导致每次刷新图标泄漏一个 GDI 句柄 (常驻程序累积可耗尽句柄)。
         [DllImport("user32.dll", SetLastError = true)]
@@ -112,6 +120,10 @@ namespace LogitechBatteryMonitor
             public int Soc;           // 电量百分比 (0-100)
             public int Voltage;       // 电压 (mV)，仅 0x1F20 / 0x1001 电压型特征有效，其余为 0
             public bool IsCharging;
+            public bool Disconnected;  // 经去抖确认的断连状态：true=设备已关机/离线(dongle 仍回包但电压为失效残留值如 5mV)
+            public bool WasDisconnected; // 上一轮经确认的断连状态，用于检测“断连→恢复”跳变并弹重连提示
+            public bool RawDisconnected; // 本轮原始读数是否判为断连(未去抖)。供 PollBatteryStatus 做连续确认
+            public int DisconnectStreak; // 连续判为断连的轮次数。达到阈值才确认 Disconnected，滤掉唤醒瞬间单帧脏读
             public bool LowBatteryNotified;
             public bool InitialNotified;
             public int FailCount;
@@ -126,6 +138,24 @@ namespace LogitechBatteryMonitor
         // 待迁移别名表：完整型号名 -> 别名。仅用于兼容旧格式 (旧 config 的 aliases 段、旧 aliases.txt)。
         // 别名现已并入 devices 条目的 Alias 字段；此表里的项会在设备探到/命中时按型号名匹配落到其条目上。
         private Dictionary<string, string> pendingAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // 电压合理性下限 (mV)：锂电池放电到 3.3V 即强制关机，物理上不可能更低还在报数。
+        // 低于此阈值的电压读数判定为设备已关机/离线 (dongle 仍回包但电压为失效残留值，如 5mV)，
+        // 标记 Disconnected，文案显示 "Disconnected"，不参与低电量警报、托盘图标与历史记录。
+        private const int VoltageOfflineFloorMv = 3000;
+
+        // Centurion 协议哨兵特征码。PRO X 2 LIGHTSPEED (PID 0x0af7) 等较新罗技耳机不走 HID++，
+        // 而是用 Logitech 私有 Centurion 协议读电量：端点 usagePage 0xFFA0、报告 ID 0x51、64 字节帧。
+        // 这是 G HUB 实际使用的通道。协议依据开源项目 HeadsetControl (GPL-2.0) 复刻。
+        // 用一个不与任何真实 HID++ 特征码冲突的哨兵值标记此类设备，使其复用现有的探测/缓存/轮询机制，
+        // 同时在 TryReadDeviceBattery 与 ProbeAndGetDeviceInfo 里分流到 Centurion 收发路径。
+        private const int FEATURE_CENTURION = 0xCE17;
+        private const int CENTURION_FRAME = 64;       // Centurion 帧固定 64 字节
+        private const byte CENTURION_REPORT_ID = 0x51; // 端点声明的输出/输入报告 ID
+
+        // 断连去抖：原始读数判为断连需连续确认这么多轮才真正置 Disconnected，
+        // 滤掉无线设备 (如 G903) 唤醒瞬间单帧电压脏读 (≈0) 造成的“假断连→误报 0% 低电量”。
+        private const int DisconnectConfirmRounds = 2;
 
         // 用户配置：是否在托盘浮窗中显示电压 (mV)。仅电压型特征 0x1F20/0x1001 有数据，持久化到 config.json
         private bool showVoltage = false;
@@ -152,6 +182,36 @@ namespace LogitechBatteryMonitor
         // 当前正在探测的接口短标识 (如 "pid_c539 mi_02 col02")，供底层收发日志标注归属。
         // 探测在单线程内顺序执行，用实例字段贯穿即可，免去给每个协议方法都加参数。
         private string probeTag = "";
+
+        // 当前 handle 端点的 HID 报告长度 (字节)，由 caps 决定。Windows HID 驱动要求写/读缓冲
+        // 必须严格等于端点的 output/inputReportByteLength，否则 WriteFile 报 err=87 直接失败。
+        // 不同设备不同：G933 控制端点=20，PRO X 2 (0xFF13)=62。探测/轮询两条路径打开 handle、
+        // 取 caps 后写入这对字段，SendHidpp 据此分配缓冲。同 probeTag，收发是单线程顺序执行，
+        // 用实例字段贯穿即可。默认 20 作为回退 (caps 取不到或返回 0 时)。
+        private int curOutReportLen = 20;
+        private int curInReportLen = 20;
+
+        // 从已打开的 handle 取报告长度写入 curOut/InReportLen；取不到则回退 20。
+        private void SetReportLengthsFromHandle(IntPtr handle)
+        {
+            curOutReportLen = 20;
+            curInReportLen = 20;
+            IntPtr preparsed;
+            if (!HidD_GetPreparsedData(handle, out preparsed)) return;
+            try
+            {
+                HIDP_CAPS caps = new HIDP_CAPS();
+                if (HidP_GetCaps(preparsed, ref caps) >= 0)
+                {
+                    if (caps.outputReportByteLength > 0) curOutReportLen = caps.outputReportByteLength;
+                    if (caps.inputReportByteLength > 0) curInReportLen = caps.inputReportByteLength;
+                }
+            }
+            finally
+            {
+                HidD_FreePreparsedData(preparsed);
+            }
+        }
 
         // 探测结果缓存：设备路径 -> 已探明的通道/特征/型号名。
         // 探测 (通道测活 + 特征发现 + 读型号名) 很昂贵 (鼠标唤醒可达数百 ms、空槽位要等满超时)，
@@ -203,10 +263,13 @@ namespace LogitechBatteryMonitor
             // 通知气泡
             { "bal_connected_title", new[] { "设备已连接", "Device Connected" } },
             { "bal_connected_body",  new[] { "成功连上您的 {0}！\n当前电量: {1}% [{2}]", "Connected to {0}!\nBattery: {1}% [{2}]" } },
+            { "bal_reconnected_title", new[] { "设备已重新连接", "Device Reconnected" } },
+            { "bal_reconnected_body",  new[] { "{0} 已恢复连接。\n当前电量: {1}% [{2}]", "{0} is back online.\nBattery: {1}% [{2}]" } },
             { "bal_low_title",       new[] { "{0} 低电量警报", "{0} Low Battery" } },
             { "bal_low_body",        new[] { "电量已跌至 {0}%！\n请及时接入充电器，以防关机。", "Battery dropped to {0}%!\nPlease charge soon to avoid shutdown." } },
             { "status_charging",     new[] { "充电中 (⚡)", "Charging (⚡)" } },
             { "status_discharging",  new[] { "放电中 (🔋)", "Discharging (🔋)" } },
+            { "status_disconnected", new[] { "已断开", "Disconnected" } },
             // 别名对话框
             { "alias_none_title", new[] { "设置别名", "Set Alias" } },
             { "alias_none_body",  new[] { "当前没有已连接的罗技设备。\n请先确保设备已连接并被检测到。", "No Logitech device connected.\nPlease make sure a device is connected and detected first." } },
@@ -320,12 +383,31 @@ namespace LogitechBatteryMonitor
                     scan.InitialNotified = existing.InitialNotified;
                     scan.LowBatteryNotified = existing.LowBatteryNotified;
                     scan.FailCount = existing.FailCount;
+                    // 断连状态需跨轮延续：上一轮确认的断连状态、连续断连计数都从 existing 继承，
+                    // 才能做去抖确认与“断连→恢复”跳变检测
+                    scan.Disconnected = existing.Disconnected;
+                    scan.DisconnectStreak = existing.DisconnectStreak;
                 }
 
                 // 读写采样
                 if (TryReadDeviceBattery(scan))
                 {
                     scan.FailCount = 0;
+
+                    // 断连去抖：单帧原始判断 RawDisconnected 不直接采信，连续达到阈值才确认为 Disconnected。
+                    // 这样可滤掉无线鼠标 (如 G903) 从休眠唤醒时第一帧电压脏读 (≈0mV) 造成的假断连，
+                    // 避免误报“0% 低电量”和“断开→重连”闪烁。恢复正常读数则立即清零、解除断连。
+                    if (scan.RawDisconnected)
+                    {
+                        scan.DisconnectStreak++;
+                        scan.Disconnected = scan.DisconnectStreak >= DisconnectConfirmRounds;
+                    }
+                    else
+                    {
+                        scan.DisconnectStreak = 0;
+                        scan.Disconnected = false;
+                    }
+
                     nextActiveDevices.Add(scan);
                 }
                 else
@@ -379,6 +461,7 @@ namespace LogitechBatteryMonitor
                 string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 foreach (var dev in devices)
                 {
+                    if (dev.Disconnected) continue; // 断连设备的失效 0%/电压不写入历史，避免污染标定曲线
                     sb.Append(now).Append(',')
                       .Append(CsvField(dev.DeviceName)).Append(',')
                       .Append(CsvField(dev.FullName)).Append(',')
@@ -422,8 +505,18 @@ namespace LogitechBatteryMonitor
                 return false;
             }
 
+            // 轮询期独立打开 handle，和探测期不共享，必须自己取一次报告长度。
+            // 否则会沿用上一台设备的长度，给本设备发错长度的缓冲 → WriteFile err=87 读不到。
+            SetReportLengthsFromHandle(handle);
+
             try
             {
+                // Centurion 设备 (PRO X 2 等)：走私有 0x51/64字节协议，不走 HID++
+                if (dev.FeatureId == FEATURE_CENTURION)
+                {
+                    return ReadCenturionBattery(handle, dev);
+                }
+
                 // 1004 协议读电量用 Function 0x01，其余特征用 Function 0x00 (SendHidpp 内部会 <<4)
                 int func = dev.FeatureId == 0x1004 ? 0x01 : 0x00;
                 byte[] response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500);
@@ -438,7 +531,8 @@ namespace LogitechBatteryMonitor
                     byte status = response[6];
                     dev.Voltage = voltage;
                     dev.IsCharging = (status & 0x02) != 0;
-                    dev.Soc = MapVoltageToSoc(voltage);
+                    dev.RawDisconnected = voltage < VoltageOfflineFloorMv; // 本帧原始判断；去抖确认在 PollBatteryStatus
+                    dev.Soc = dev.RawDisconnected ? 0 : MapVoltageToSoc(voltage);
                 }
                 else if (dev.FeatureId == 0x1001)
                 {
@@ -447,11 +541,13 @@ namespace LogitechBatteryMonitor
                     byte status = response[6];
                     dev.Voltage = voltage;
                     dev.IsCharging = (status & 0x80) != 0; // bit7 表示充电中 (与 Solaar 一致)
-                    dev.Soc = MapVoltageToSoc(voltage);
+                    dev.RawDisconnected = voltage < VoltageOfflineFloorMv; // 本帧原始判断；去抖确认在 PollBatteryStatus
+                    dev.Soc = dev.RawDisconnected ? 0 : MapVoltageToSoc(voltage);
                 }
                 else if (dev.FeatureId == 0x1004)
                 {
                     dev.Voltage = 0; // 百分比型特征无电压数据
+                    dev.RawDisconnected = false; // 百分比型特征无电压失效问题
                     dev.Soc = response[4];
                     if (dev.Soc == 0)
                     {
@@ -467,6 +563,7 @@ namespace LogitechBatteryMonitor
                 else if (dev.FeatureId == 0x1000)
                 {
                     dev.Voltage = 0; // 百分比型特征无电压数据
+                    dev.RawDisconnected = false; // 百分比型特征无电压失效问题
                     dev.Soc = response[4];
                     byte status = response[6];
                     dev.IsCharging = status >= 1 && status <= 3;
@@ -629,6 +726,7 @@ namespace LogitechBatteryMonitor
             deviceIndex = 0xFF;
             deviceName = "罗技设备";
             bool writeFailedStructural = false; // 写失败 (端点不收长报告) 标记，作用域需覆盖到方法末尾的 return
+            int probeUsagePage = 0;             // 本端点的 HID usage page，供 Centurion 端点 (0xFFA0) 判定
 
             // 尝试以共享读写打开设备
             IntPtr handle = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
@@ -647,14 +745,22 @@ namespace LogitechBatteryMonitor
                     HIDP_CAPS caps = new HIDP_CAPS();
                     if (HidP_GetCaps(preparsedData, ref caps) >= 0)
                     {
-                        bool isControlEndpoint = caps.usagePage == 0xFF00 || caps.usagePage == 0xFF43;
+                        // 罗技 HID++ 控制端点都落在厂商自定义页段 0xFF00–0xFFFF。
+                        // 旧代码只认 0xFF00/0xFF43，会漏掉 PRO X 2 的 0xFF13 控制端点。
+                        bool isControlEndpoint = caps.usagePage >= 0xFF00 && caps.usagePage <= 0xFFFF;
+                        // 报告长度因端点而异 (G933=20、PRO X 2=62)。收发缓冲必须严格等长，
+                        // 否则 WriteFile 报 err=87。这里探测期取出，供本轮所有 SendHidpp 使用。
+                        curOutReportLen = caps.outputReportByteLength > 0 ? caps.outputReportByteLength : 20;
+                        curInReportLen = caps.inputReportByteLength > 0 ? caps.inputReportByteLength : 20;
                         LogDebug("  UsagePage=0x" + caps.usagePage.ToString("X") + " Usage=0x" + caps.usage.ToString("X")
+                            + " outLen=" + curOutReportLen + " inLen=" + curInReportLen
                             + (isControlEndpoint ? " (HID++ 控制端点)" : " → 跳过：非控制端点"));
                         if (!isControlEndpoint)
                         {
                             HidD_FreePreparsedData(preparsedData);
                             return PROBE_SKIP; // 非控制端点由描述符决定，永久跳过
                         }
+                        probeUsagePage = caps.usagePage;
                     }
                     else
                     {
@@ -668,6 +774,31 @@ namespace LogitechBatteryMonitor
                 {
                     LogDebug("  跳过：HidD_GetPreparsedData 失败");
                     return PROBE_SKIP;
+                }
+
+                // 1.5 Centurion 端点优先：PRO X 2 等设备的电量走私有 Centurion 协议 (usagePage 0xFFA0,
+                //     报告 ID 0x51, 64B)，不走 HID++。在此端点上先试 Centurion 裸包电量读，成功则直接
+                //     标记为哨兵特征 FEATURE_CENTURION 录入；不成功 (如该 0xFFA0 不是电量端点) 再走 HID++。
+                if (probeUsagePage == 0xFFA0)
+                {
+                    LogiDevice probe = new LogiDevice();
+                    if (ReadCenturionBattery(handle, probe))
+                    {
+                        featureId = FEATURE_CENTURION;
+                        featureIndex = 1;       // 哨兵：>0 以满足缓存录入条件，Centurion 不用真实索引
+                        deviceIndex = 0xFF;
+                        LogDebug("  Centurion 端点电量读取成功 (电量 " + probe.Soc + "%"
+                            + (probe.Disconnected ? "，当前关机/未连接" : "") + ") → 按 Centurion 设备录入");
+
+                        System.Text.StringBuilder cn = new System.Text.StringBuilder(256);
+                        if (HidD_GetProductString(handle, cn, 512))
+                        {
+                            string nm = cn.ToString().Trim();
+                            if (!string.IsNullOrEmpty(nm)) deviceName = nm;
+                        }
+                        return PROBE_SUCCESS;
+                    }
+                    LogDebug("  Centurion 端点电量读取未成功，回退尝试 HID++");
                 }
 
                 // 2. 遍历可能的设备通道：0xFF (直连/单接收器) -> 1..6 (优联/Bolt 多设备接收器子通道)
@@ -857,13 +988,22 @@ namespace LogitechBatteryMonitor
             List<string> devInfos = new List<string>();
             foreach (var dev in activeDevices)
             {
-                string icon = dev.IsCharging ? "⚡" : "🔋";
-                string line = dev.DeviceName + ":" + dev.Soc + "%";
-                if (showVoltage && dev.Voltage > 0)
+                string line;
+                if (dev.Disconnected)
                 {
-                    line += "(" + dev.Voltage + "mV)";
+                    // 设备已关机/离线：隐藏失效电压与百分比，仅显示断连文案
+                    line = dev.DeviceName + ":" + L("status_disconnected") + "[🔌]";
                 }
-                line += "[" + icon + "]";
+                else
+                {
+                    string icon = dev.IsCharging ? "⚡" : "🔋";
+                    line = dev.DeviceName + ":" + dev.Soc + "%";
+                    if (showVoltage && dev.Voltage > 0)
+                    {
+                        line += "(" + dev.Voltage + "mV)";
+                    }
+                    line += "[" + icon + "]";
+                }
                 devInfos.Add(line);
             }
             string trayText = string.Join("\r\n", devInfos.ToArray());
@@ -874,9 +1014,14 @@ namespace LogitechBatteryMonitor
             trayIcon.Text = trayText;
 
             // 2. 托盘电量图标：显示当前电量最吃紧的非充电设备
+            //    断连设备(0%失效读数)不参与图标选择，否则会一直霸占红色 0% 电池图标。
             LogiDevice worstDevice = null;
             foreach (var dev in activeDevices)
             {
+                if (dev.Disconnected)
+                {
+                    continue;
+                }
                 if (worstDevice == null)
                 {
                     worstDevice = dev;
@@ -904,11 +1049,30 @@ namespace LogitechBatteryMonitor
                     oldIcon.Dispose();
                 }
             }
+            else
+            {
+                // 有设备条目但全部断连：显示灰色图标，而非停留在旧的 0% 红电池
+                Icon oldIcon = trayIcon.Icon;
+                trayIcon.Icon = CreateStaticIcon(Color.Gray);
+                if (oldIcon != null && oldIcon != SystemIcons.Application)
+                {
+                    oldIcon.Dispose();
+                }
+            }
 
-            // 3. 处理各设备的首次连接通知与低电量警告
+            // 3. 处理各设备的首次连接通知、断连→恢复重连提示与低电量警告
             foreach (var dev in activeDevices)
             {
                 string statusStr = dev.IsCharging ? L("status_charging") : L("status_discharging");
+
+                // 断连设备：不弹首次/重连/低电通知 (失效 0% 会误报)，仅记录本轮断连状态供下轮跳变检测。
+                // 低电标志一并复位，避免恢复后立刻重复弹历史低电警报。
+                if (dev.Disconnected)
+                {
+                    dev.WasDisconnected = true;
+                    dev.LowBatteryNotified = false;
+                    continue;
+                }
 
                 // 首次识别弹窗
                 if (!dev.InitialNotified)
@@ -916,6 +1080,12 @@ namespace LogitechBatteryMonitor
                     trayIcon.ShowBalloonTip(3000, L("bal_connected_title"), L("bal_connected_body", dev.DeviceName, dev.Soc, statusStr), ToolTipIcon.Info);
                     dev.InitialNotified = true;
                 }
+                // 断连→恢复跳变：上一轮确认断连、本轮恢复正常读数，弹“已重新连接”提示
+                else if (dev.WasDisconnected)
+                {
+                    trayIcon.ShowBalloonTip(3000, L("bal_reconnected_title"), L("bal_reconnected_body", dev.DeviceName, dev.Soc, statusStr), ToolTipIcon.Info);
+                }
+                dev.WasDisconnected = false;
 
                 // 低电警报 (阈值可配置)
                 if (dev.Soc <= lowBatteryThreshold && !dev.IsCharging)
@@ -949,25 +1119,46 @@ namespace LogitechBatteryMonitor
         // 约定 rttMs = -1 表示 WriteFile 失败 (端点不收长报告)，>=0 表示写成功后的读耗时。
         private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, out int rttMs, params byte[] payload)
         {
-            byte[] req = new byte[20];
+            // 报告缓冲长度必须严格等于端点的 output/inputReportByteLength，否则 WriteFile 报 err=87。
+            // 这对长度由打开 handle 后取 caps 的调用方 (SetReportLengthsFromHandle) 写入
+            // curOutReportLen/curInReportLen；取不到 (<=0) 时回退 20——G933/G903 的控制端点
+            // 恰好是 20，历史上一直硬编码于此。
+            int outLen = curOutReportLen > 0 ? curOutReportLen : 20;
+            int inLen = curInReportLen > 0 ? curInReportLen : 20;
+
+            // HID++ 报文本体固定写在前 20 字节，其余补零到端点要求的 outLen
+            byte[] req = new byte[outLen];
             req[0] = 0x11;
             req[1] = (byte)deviceIndex;
             req[2] = (byte)featIndex;
             req[3] = (byte)(func << 4);
             if (payload != null)
             {
-                for (int i = 0; i < payload.Length && 4 + i < 20; i++) req[4 + i] = payload[i];
+                for (int i = 0; i < payload.Length && 4 + i < 20 && 4 + i < outLen; i++) req[4 + i] = payload[i];
             }
 
             rttMs = -1;
             uint written = 0;
-            bool writeOk = WriteFile(handle, req, (uint)req.Length, out written, IntPtr.Zero);
-            if (!writeOk || written != req.Length)
+            bool writeOk = WriteFile(handle, req, (uint)req.Length, out written, IntPtr.Zero) && written == req.Length;
+            if (!writeOk)
             {
-                return null; // rttMs 保持 -1：写失败
+                // 必须紧跟 WriteFile 取错误码，避免被后续调用覆盖
+                int writeErr = Marshal.GetLastWin32Error();
+                // 某些罗技厂商端点 (如 PRO X 2 的 0xFF13) 拒绝 WriteFile (err=1/87)，
+                // 但接受 HidD_SetOutputReport (走 IOCTL 控制通道而非 write 管道)。回退再试一次。
+                // 仅当 WriteFile 与 SetOutputReport 都失败，才算端点结构性不收长报告 (rttMs 保持 -1，
+                // 上层据此判 PROBE_WRITE_FAILED 永久跳过)。
+                bool setOk = HidD_SetOutputReport(handle, req, (uint)req.Length);
+                int setErr = setOk ? 0 : Marshal.GetLastWin32Error();
+                LogDebug("    [发送] outLen=" + outLen + " WriteFile失败 err=" + writeErr
+                    + " → SetOutputReport " + (setOk ? "成功" : "也失败 err=" + setErr));
+                if (!setOk)
+                {
+                    return null; // rttMs 保持 -1：写失败 (两种写法都不收)
+                }
             }
 
-            byte[] readBuf = new byte[20];
+            byte[] readBuf = new byte[inLen];
             uint read = 0;
 
             // 计时从写出后开始，到读完成结束，即设备的实际回包延迟
@@ -988,7 +1179,24 @@ namespace LogitechBatteryMonitor
             sw.Stop();
             rttMs = (int)sw.ElapsedMilliseconds;
 
-            return (readOk && read == readBuf.Length) ? readBuf : null;
+            // HID++ 应答本体就是前 20 字节，后面是 padding。读够 20 字节即视为有效，
+            // 统一返回 20 字节缓冲供上层按固定偏移解析 (response[2..6] 等)。
+            if (readOk && read >= 20)
+            {
+                if (readBuf.Length == 20) return readBuf;
+                byte[] r = new byte[20];
+                Array.Copy(readBuf, r, 20);
+                return r;
+            }
+            // ReadFile 读超时/不回包：对走 SetOutputReport 的端点 (如 PRO X 2)，应答需用
+            // HidD_GetInputReport 从控制通道取。兜底再读一次。
+            if (HidD_GetInputReport(handle, readBuf, (uint)readBuf.Length))
+            {
+                byte[] r = new byte[20];
+                Array.Copy(readBuf, r, 20);
+                return r;
+            }
+            return null;
         }
 
         // 在完整 LoadConfig 之前，仅从 config.json 轻量探出 debugEnabled 开关。
@@ -1685,9 +1893,133 @@ namespace LogitechBatteryMonitor
         }
 
         // ==========================================
+        // --- Centurion 电量协议 (PRO X 2 LIGHTSPEED 等) ---
+        // ==========================================
+        // 背景：PRO X 2 (PID 0af7) 不走 HID++。它的电量在 col03 / usagePage 0xFFA0 端点，
+        // 用罗技私有的 "Centurion" 协议：报告 ID 0x51、64 字节帧。G HUB 即通过此通道读电量。
+        // 协议依据开源项目 HeadsetControl (GPL-2.0) 的实现复刻，已在本机 PRO X 2 实测读到电量。
+        //   请求帧 (64B)：[0]=0x51 [1]=0x08 [3]=0x03 [4]=0x1a [6]=0x03 [8]=0x04 [9]=0x0a 其余0
+        //   响应判定：    [0]=0x51 [1]=0x0b [8]=0x04，长度>=13
+        //   解析：        电量% = packet[10]；packet[12]==0x02 表示充电中
+        //   关机包：      [0]=0x51 [1]=0x05 [6]=0x00 (设备关机/未连接)
+        //   ACK 包：      [0]=0x51 [1]=0x03；电源事件包：[0]=0x51 [1]=0x05 —— 均跳过继续读
+        // 常量 FEATURE_CENTURION / CENTURION_FRAME / CENTURION_REPORT_ID 在成员变量区声明。
+
+        // 向 Centurion 端点发一次电量请求并读取响应。成功时把电量/充电/在线状态写入 dev，返回 true。
+        // 关机包 → dev.Disconnected=true 返回 true (视为成功读到“已关机”状态)。
+        // 写失败/读不到有效响应 → 返回 false (上层按采样失败处理)。
+        private bool ReadCenturionBattery(IntPtr handle, LogiDevice dev)
+        {
+            byte[] req = new byte[CENTURION_FRAME];
+            req[0] = 0x51; req[1] = 0x08; req[3] = 0x03; req[4] = 0x1a; req[6] = 0x03; req[8] = 0x04; req[9] = 0x0a;
+
+            uint written;
+            bool wrote = WriteFile(handle, req, (uint)CENTURION_FRAME, out written, IntPtr.Zero) && written == CENTURION_FRAME;
+            if (!wrote)
+            {
+                // col03 端点声明了输出报告 0x51，WriteFile 一般直接成功；失败则回退 IOCTL 通道
+                if (!HidD_SetOutputReport(handle, req, (uint)CENTURION_FRAME))
+                {
+                    return false;
+                }
+            }
+
+            // 设备会先回 ACK / 电源事件包，需多读几帧才到电量响应包
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                byte[] resp = ReadCenturionFrame(handle);
+                if (resp == null) continue;
+
+                // 关机/未连接包
+                if (resp.Length >= 7 && resp[0] == 0x51 && resp[1] == 0x05 && resp[6] == 0x00)
+                {
+                    dev.Voltage = 0;
+                    dev.Soc = 0;
+                    dev.IsCharging = false;
+                    dev.RawDisconnected = true;
+                    return true;
+                }
+                // 电源事件包 / ACK 包：继续读
+                if (resp.Length >= 2 && resp[0] == 0x51 && (resp[1] == 0x05 || resp[1] == 0x03)) continue;
+                // 电量响应包
+                if (resp.Length >= 13 && resp[0] == 0x51 && resp[1] == 0x0b && resp[8] == 0x04)
+                {
+                    int level = resp[10];
+                    if (level > 100) level = 100;
+                    dev.Voltage = 0; // Centurion 给的是百分比，无电压
+                    dev.Soc = level;
+                    dev.IsCharging = resp[12] == 0x02;
+                    dev.RawDisconnected = false;
+                    return true;
+                }
+                // 其它包：继续读
+            }
+            return false;
+        }
+
+        // 读一帧 Centurion 报告：ReadFile 带超时，失败回退 HidD_GetInputReport(buf[0]=0x51)。
+        private byte[] ReadCenturionFrame(IntPtr handle)
+        {
+            byte[] readBuf = new byte[CENTURION_FRAME];
+            uint read = 0;
+            bool completed = false;
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                Thread.Sleep(1000);
+                if (!completed) CancelIoEx(handle, IntPtr.Zero);
+            });
+            bool ok = ReadFile(handle, readBuf, (uint)CENTURION_FRAME, out read, IntPtr.Zero);
+            completed = true;
+            if (ok && read >= 1) return readBuf;
+
+            byte[] inBuf = new byte[CENTURION_FRAME];
+            inBuf[0] = CENTURION_REPORT_ID;
+            if (HidD_GetInputReport(handle, inBuf, (uint)CENTURION_FRAME)) return inBuf;
+            return null;
+        }
+
+        // ==========================================
         // --- 罗技电压映射算法 ---
         // ==========================================
+        // 映射表说明：
+        //   index i 对应 SOC = 100 - i，数组按电压降序排列。voltage > voltages[i] 即判为 (100-i)%。
+        //
+        //   上半段（index 0..14，100%→86%，>=4037mV）沿用 g-web 原表，未改动：
+        //   该区间本机未实测，且 PRO X 2 等设备依赖其上半段（~4133mV→96%），保持兼容。
+        //
+        //   下半段（index 15..99，85%→1%）依据 G933 一次完整放电实测曲线（4037mV/86% → 3306mV
+        //   强制关机）重新标定：百分比随【使用时长】线性下降（电池按容量耗尽，而非电压线性），
+        //   0% 锚定到 3.3V (3300mV) 实测关机点。修正了旧表“3537mV 即判 1%、之后约 2.7 小时
+        //   续航全被算作 0%”的问题。标定脚本见 build_voltage_table.py。
         static int MapVoltageToSoc(int voltage)
+        {
+            int[] voltages = new int[] {
+                4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075,
+                4067, 4059, 4051, 4043, 4037, 4026, 4018, 4009, 3999, 3992,
+                3983, 3975, 3966, 3957, 3950, 3940, 3934, 3924, 3915, 3904,
+                3894, 3884, 3876, 3868, 3861, 3853, 3846, 3841, 3834, 3830,
+                3823, 3820, 3815, 3810, 3806, 3801, 3794, 3792, 3787, 3783,
+                3779, 3775, 3771, 3766, 3764, 3762, 3757, 3755, 3752, 3741,
+                3740, 3738, 3735, 3728, 3726, 3722, 3717, 3712, 3708, 3703,
+                3696, 3692, 3691, 3685, 3683, 3679, 3673, 3672, 3669, 3665,
+                3661, 3657, 3654, 3649, 3644, 3638, 3633, 3628, 3624, 3623,
+                3620, 3616, 3614, 3607, 3591, 3566, 3535, 3495, 3447, 3388
+            };
+
+            for (int i = 0; i < voltages.Length; i++)
+            {
+                if (voltage > voltages[i])
+                {
+                    return voltages.Length - i;
+                }
+            }
+            return 0;
+        }
+
+        // 旧版电压映射表（保留备用）。来自开源项目 g-web，最低档锚在 3537mV=1%。
+        // 经 G933 实测，3.3V 才是真正的强制关机点，旧表会把 3537mV 以下约 2.7 小时续航
+        // 全部判为 0%。新逻辑已切换到上方 MapVoltageToSoc，此函数仅作对照参考，未被调用。
+        static int MapVoltageToSocLegacy(int voltage)
         {
             int[] voltages = new int[] {
                 4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075,

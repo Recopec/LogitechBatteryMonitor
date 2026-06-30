@@ -2,7 +2,8 @@
   "showVoltage": true,
   "lowBatteryThreshold": 20,
   "debugEnabled": true,
-  "pollIntervalSec": 5,
+  "historyEnabled": true,
+  "pollIntervalSec": 60,
   "language": "zh",
   "devices": {
     "pid_0a5b mi_03 col03": {
@@ -18,7 +19,13 @@
       "DeviceIndex": 1,
       "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
       "Alias": "G903"
+    },
+    "pid_0af7 mi_03 col03": {
+      "FeatureId": "0xCE17",
+      "FeatureIndex": 1,
+      "DeviceIndex": 255,
+      "FullName": "PRO X 2 LIGHTSPEED",
+      "Alias": "GPX2"
     }
-  },
-  "historyEnabled": true
+  }
 }
