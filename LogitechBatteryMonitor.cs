@@ -4,6 +4,7 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Collections.Generic;
+using Microsoft.Win32;
 
 namespace LogitechBatteryMonitor
 {
@@ -243,6 +244,10 @@ namespace LogitechBatteryMonitor
         private string language = "zh";
         private MenuItem languageMenuItem;
 
+        // 开机自启菜单项。Checked 状态实时读注册表 (HKCU Run 键)，不持久化到 config.json，
+        // 避免 config 与注册表两边状态不一致——注册表本身就是唯一真相源。
+        private MenuItem autoStartMenuItem;
+
         // 翻译表：键 -> (zh, en)。面向用户的 UI 文案统一走 L(key) 取当前语言文本。
         // 调试日志 (LogDebug) 不翻译，仍用中文。
         private static readonly Dictionary<string, string[]> TRANS = new Dictionary<string, string[]>
@@ -255,6 +260,7 @@ namespace LogitechBatteryMonitor
             { "menu_show_voltage",new[] { "显示电压", "Show Voltage" } },
             { "menu_debug_log",   new[] { "调试日志", "Debug Log" } },
             { "menu_history",     new[] { "电量历史记录", "Battery History Log" } },
+            { "menu_autostart",   new[] { "开机启动", "Start with Windows" } },
             { "menu_language",    new[] { "语言: 中文", "Language: English" } },
             { "menu_about",       new[] { "关于", "About" } },
             { "menu_exit",        new[] { "退出", "Exit" } },
@@ -331,6 +337,9 @@ namespace LogitechBatteryMonitor
 
             // 启动即加载统一配置文件 (别名表 + 界面设置)
             LoadConfig();
+
+            // 若开机启动已开启，用当前 exe 路径刷新注册表值，使其在 exe 被移动后自愈
+            RefreshAutoStartPathIfEnabled();
 
             // 1. 初始化系统托盘
             trayIcon = new NotifyIcon()
@@ -1664,6 +1673,92 @@ namespace LogitechBatteryMonitor
             SaveConfig();
         }
 
+        // 开机启动：写/删 HKCU\...\Run 下的注册表值 (无需管理员)。注册表本身即真相源，
+        // 不存进 config.json，避免两边不一致。切换后立即按当前实际状态回写菜单勾选。
+        private void OnToggleAutoStart(object sender, EventArgs e)
+        {
+            bool enable = !IsAutoStartEnabled();
+            SetAutoStart(enable);
+            // 以注册表的实际结果为准刷新勾选 (写失败时不会误显示为已开启)
+            if (autoStartMenuItem != null) autoStartMenuItem.Checked = IsAutoStartEnabled();
+        }
+
+        // HKCU 下的开机启动注册表项位置与值名
+        private const string AutoStartRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string AutoStartValueName = "LogitechBatteryMonitor";
+
+        // 当前 exe 的全路径，用引号包裹以兼容路径含空格的情况
+        private static string AutoStartCommand()
+        {
+            return "\"" + Application.ExecutablePath + "\"";
+        }
+
+        // 读注册表判断开机启动是否已开启 (值存在即视为开启)
+        private static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(AutoStartRunKey, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue(AutoStartValueName);
+                    return val != null && !string.IsNullOrEmpty(val.ToString());
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 写/删开机启动注册表值。enable=true 写入当前 exe 路径，false 删除该值。
+        private void SetAutoStart(bool enable)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(AutoStartRunKey, true))
+                {
+                    if (key == null) return;
+                    if (enable)
+                    {
+                        key.SetValue(AutoStartValueName, AutoStartCommand());
+                    }
+                    else
+                    {
+                        if (key.GetValue(AutoStartValueName) != null) key.DeleteValue(AutoStartValueName, false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("设置开机启动失败: " + ex.Message);
+            }
+        }
+
+        // 若开机启动已开启，用当前 exe 路径刷新注册表值——exe 被移动后自愈，永远指向正确位置。
+        private void RefreshAutoStartPathIfEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(AutoStartRunKey, true))
+                {
+                    if (key == null) return;
+                    object val = key.GetValue(AutoStartValueName);
+                    if (val == null) return; // 未开启，不动
+                    string current = AutoStartCommand();
+                    if (!string.Equals(val.ToString(), current, StringComparison.OrdinalIgnoreCase))
+                    {
+                        key.SetValue(AutoStartValueName, current);
+                        LogDebug("开机启动路径已自愈刷新为: " + current);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("刷新开机启动路径失败: " + ex.Message);
+            }
+        }
+
         // 刷新两个带当前值的菜单项文字，单一来源，构造时与值变更后统一调用
         private void RefreshValueMenuLabels()
         {
@@ -1683,6 +1778,9 @@ namespace LogitechBatteryMonitor
             historyMenuItem = new MenuItem(L("menu_history"), OnToggleHistory);
             historyMenuItem.Checked = historyEnabled;
 
+            autoStartMenuItem = new MenuItem(L("menu_autostart"), OnToggleAutoStart);
+            autoStartMenuItem.Checked = IsAutoStartEnabled();
+
             thresholdMenuItem = new MenuItem("", OnSetThreshold);
             pollIntervalMenuItem = new MenuItem("", OnSetPollInterval);
             RefreshValueMenuLabels();
@@ -1697,6 +1795,7 @@ namespace LogitechBatteryMonitor
                 showVoltageMenuItem,
                 debugMenuItem,
                 historyMenuItem,
+                autoStartMenuItem,
                 languageMenuItem,
                 new MenuItem(L("menu_about"), OnAbout),
                 new MenuItem(L("menu_exit"), OnExit)
@@ -1974,34 +2073,6 @@ namespace LogitechBatteryMonitor
                 3696, 3692, 3691, 3685, 3683, 3679, 3673, 3672, 3669, 3665,
                 3661, 3657, 3654, 3649, 3644, 3638, 3633, 3628, 3624, 3623,
                 3620, 3616, 3614, 3607, 3591, 3566, 3535, 3495, 3447, 3388
-            };
-
-            for (int i = 0; i < voltages.Length; i++)
-            {
-                if (voltage > voltages[i])
-                {
-                    return voltages.Length - i;
-                }
-            }
-            return 0;
-        }
-
-        // 旧版电压映射表（保留备用）。来自开源项目 g-web，最低档锚在 3537mV=1%。
-        // 经 G933 实测，3.3V 才是真正的强制关机点，旧表会把 3537mV 以下约 2.7 小时续航
-        // 全部判为 0%。新逻辑已切换到上方 MapVoltageToSoc，此函数仅作对照参考，未被调用。
-        static int MapVoltageToSocLegacy(int voltage)
-        {
-            int[] voltages = new int[] {
-                4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075,
-                4067, 4059, 4051, 4043, 4035, 4027, 4019, 4011, 4003, 3997,
-                3989, 3983, 3976, 3969, 3961, 3955, 3949, 3942, 3935, 3929,
-                3922, 3916, 3909, 3902, 3896, 3890, 3883, 3877, 3870, 3865,
-                3859, 3853, 3848, 3842, 3837, 3833, 3828, 3824, 3819, 3815,
-                3811, 3808, 3804, 3800, 3797, 3793, 3790, 3787, 3784, 3781,
-                3778, 3775, 3772, 3770, 3767, 3764, 3762, 3759, 3757, 3754,
-                3751, 3748, 3744, 3741, 3737, 3734, 3730, 3726, 3724, 3720,
-                3717, 3714, 3710, 3706, 3702, 3697, 3693, 3688, 3683, 3677,
-                3671, 3666, 3662, 3658, 3654, 3646, 3633, 3612, 3579, 3537
             };
 
             for (int i = 0; i < voltages.Length; i++)
