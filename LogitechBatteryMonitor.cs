@@ -140,10 +140,6 @@ namespace LogitechBatteryMonitor
         private Control uiControl;
         private List<LogiDevice> activeDevices = new List<LogiDevice>();
 
-        // 待迁移别名表：完整型号名 -> 别名。仅用于兼容旧格式 (旧 config 的 aliases 段、旧 aliases.txt)。
-        // 别名现已并入 devices 条目的 Alias 字段；此表里的项会在设备探到/命中时按型号名匹配落到其条目上。
-        private Dictionary<string, string> pendingAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
         // 电压合理性下限 (mV)：锂电池放电到 3.3V 即强制关机，物理上不可能更低还在报数。
         // 低于此阈值的电压读数判定为设备已关机/离线 (dongle 仍回包但电压为失效残留值，如 5mV)，
         // 标记 Disconnected，文案显示 "Disconnected"，不参与低电量警报、托盘图标与历史记录。
@@ -697,7 +693,6 @@ namespace LogitechBatteryMonitor
                                 ProbeInfo cached;
                                 if (probeCache.TryGetValue(tag, out cached))
                                 {
-                                    ApplyPendingAlias(cached); // 把旧格式别名一次性迁入条目
                                     list.Add(new LogiDevice()
                                     {
                                         DevicePath = path,
@@ -734,7 +729,6 @@ namespace LogitechBatteryMonitor
                                         DeviceIndex = deviceIndex,
                                         FullName = deviceName
                                     };
-                                    ApplyPendingAlias(info); // 沿用该型号的历史别名 (若有)
                                     probeCache[tag] = info;
                                     // 首次探明即持久化到 config.json，重启后直接按此读电量
                                     SaveConfig();
@@ -1469,9 +1463,6 @@ namespace LogitechBatteryMonitor
             public int pollIntervalSec { get; set; }
             public bool historyEnabled { get; set; } // 是否记录电量历史到 battery_history.csv
             public string language { get; set; } // "zh" / "en"；缺省时跟随系统区域
-            // 旧格式遗留：早期把别名单独存这里。现已并入 devices 条目的 Alias 字段，
-            // 仅在读取旧 config 时用于迁移，写盘不再输出此段。
-            public Dictionary<string, string> aliases { get; set; }
             // 已记住的设备：短标签 (如 "pid_c539 mi_02 col02") -> 通道/特征/型号名/别名。
             // 首次探测成功后写入，重启后直接按此读电量，不再探测。
             public Dictionary<string, ProbeInfo> devices { get; set; }
@@ -1482,17 +1473,11 @@ namespace LogitechBatteryMonitor
         {
             try
             {
-                pendingAliases.Clear();
                 if (!System.IO.File.Exists(ConfigFilePath))
                 {
-                    // config.json 尚不存在：先尝试从旧版 aliases.txt / settings.txt 一次性迁移
-                    MigrateLegacyConfig();
-                    // 迁移后仍无配置文件 (全新安装、无旧文件)，用当前默认值生成一份，便于用户查看与手动编辑
-                    if (!System.IO.File.Exists(ConfigFilePath))
-                    {
-                        SaveConfig();
-                        LogDebug("未找到 config.json，已生成默认配置文件.");
-                    }
+                    // config.json 尚不存在 (全新安装)：用当前默认值生成一份，便于用户查看与手动编辑
+                    SaveConfig();
+                    LogDebug("未找到 config.json，已生成默认配置文件.");
                     return;
                 }
 
@@ -1521,17 +1506,6 @@ namespace LogitechBatteryMonitor
                 {
                     language = cfg.language;
                 }
-                // 旧格式遗留的别名表：仅作迁移过渡，按型号名暂存，设备探到后落到其条目的 Alias
-                if (cfg.aliases != null)
-                {
-                    foreach (var kv in cfg.aliases)
-                    {
-                        if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
-                        {
-                            pendingAliases[kv.Key] = kv.Value;
-                        }
-                    }
-                }
                 // 加载已记住的设备：之后按此直接读电量，不再探测。别名随条目一并读回
                 probeCache.Clear();
                 if (cfg.devices != null)
@@ -1549,74 +1523,6 @@ namespace LogitechBatteryMonitor
             catch (Exception ex)
             {
                 LogDebug("加载配置 config.json 失败: " + ex.Message);
-            }
-        }
-
-        // 一次性迁移旧版分散配置 (aliases.txt / settings.txt) 到 config.json，迁移后删除旧文件
-        private void MigrateLegacyConfig()
-        {
-            try
-            {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string oldAliasPath = System.IO.Path.Combine(baseDir, "aliases.txt");
-                string oldSettingsPath = System.IO.Path.Combine(baseDir, "settings.txt");
-
-                bool hasOldAlias = System.IO.File.Exists(oldAliasPath);
-                bool hasOldSettings = System.IO.File.Exists(oldSettingsPath);
-                if (!hasOldAlias && !hasOldSettings) return; // 没有旧文件，全新安装
-
-                // 1. 解析旧别名表 (每行: 完整名=别名)
-                if (hasOldAlias)
-                {
-                    foreach (string line in System.IO.File.ReadAllLines(oldAliasPath))
-                    {
-                        string trimmed = line.Trim();
-                        if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
-
-                        int eq = trimmed.IndexOf('=');
-                        if (eq <= 0) continue;
-
-                        string full = trimmed.Substring(0, eq).Trim();
-                        string alias = trimmed.Substring(eq + 1).Trim();
-                        if (full.Length > 0 && alias.Length > 0)
-                        {
-                            pendingAliases[full] = alias;
-                        }
-                    }
-                }
-
-                // 2. 解析旧界面设置 (每行: key=value)
-                if (hasOldSettings)
-                {
-                    foreach (string line in System.IO.File.ReadAllLines(oldSettingsPath))
-                    {
-                        string trimmed = line.Trim();
-                        if (trimmed.Length == 0 || trimmed.StartsWith("#")) continue;
-
-                        int eq = trimmed.IndexOf('=');
-                        if (eq <= 0) continue;
-
-                        string key = trimmed.Substring(0, eq).Trim();
-                        string val = trimmed.Substring(eq + 1).Trim();
-                        if (key.Equals("showVoltage", StringComparison.OrdinalIgnoreCase))
-                        {
-                            showVoltage = val.Equals("1") || val.Equals("true", StringComparison.OrdinalIgnoreCase);
-                        }
-                    }
-                }
-
-                // 3. 写出统一的 config.json
-                SaveConfig();
-                LogDebug("已将旧版 aliases.txt / settings.txt 迁移至 config.json.");
-
-                // 4. 删除旧文件
-                if (hasOldAlias) System.IO.File.Delete(oldAliasPath);
-                if (hasOldSettings) System.IO.File.Delete(oldSettingsPath);
-                LogDebug("旧版配置文件已清理完毕.");
-            }
-            catch (Exception ex)
-            {
-                LogDebug("迁移旧版配置失败: " + ex.Message);
             }
         }
 
@@ -1729,18 +1635,6 @@ namespace LogitechBatteryMonitor
             if (!string.IsNullOrEmpty(info.Alias)) return info.Alias;
             if (!string.IsNullOrEmpty(info.FullName)) return info.FullName;
             return "罗技设备";
-        }
-
-        // 把旧格式遗留的别名 (按型号名暂存) 落到对应设备条目的 Alias 上，一次性迁移
-        private void ApplyPendingAlias(ProbeInfo info)
-        {
-            if (info == null || string.IsNullOrEmpty(info.FullName)) return;
-            if (!string.IsNullOrEmpty(info.Alias)) return; // 已有别名，不覆盖
-            string alias;
-            if (pendingAliases.TryGetValue(info.FullName, out alias) && !string.IsNullOrEmpty(alias))
-            {
-                info.Alias = alias;
-            }
         }
 
         private void OnToggleShowVoltage(object sender, EventArgs e)
