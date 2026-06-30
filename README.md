@@ -16,6 +16,7 @@ Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are su
 - **Charging detection** — the icon and tooltip reflect charging vs. discharging state.
 - **Remembered device locations** — the first successful probe of a device's port/channel/feature is persisted to `config.json`; on later runs (and restarts) the battery is read directly from the remembered location, with no re-probing. A sleeping device is still remembered — it reads back automatically once it wakes.
 - **Configurable** — low-battery threshold, poll interval, voltage display, and UI language are all adjustable from the tray menu.
+- **Launch on startup** *(opt-in, off by default)* — toggle from the tray menu to start with Windows. Uses the per-user registry Run key (no admin rights), and self-heals the path if the executable is moved.
 - **Bilingual UI** — English / 中文, follows the system locale by default and can be switched at runtime.
 - **Aliases** — give any device a custom display name.
 - **Battery history log** *(opt-in, off by default)* — when enabled, every poll appends a row to `battery_history.csv` (timestamp, name, percent, voltage, charging state) so you can track usage and battery curves over time. Open it in Excel.
@@ -141,6 +142,7 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 - **充放电识别** —— 图标与提示会区分充电 / 放电状态。
 - **记住设备位置** —— 首次成功探测到的端口 / 通道 / 特征会持久化到 `config.json`；之后（含重启）直接按记录的位置读电量，不再重复探测。设备休眠也会记着——唤醒后自动读上。
 - **可配置** —— 低电量阈值、轮询间隔、电压显示、界面语言，都能在托盘菜单里调。
+- **开机启动** —— 托盘菜单一键开关。通过当前用户的注册表 `Run` 项实现（无需管理员权限）；exe 被移动后下次启动会自动校正路径。
 - **电量历史记录** —— 可选开关（默认关闭）。开启后每次轮询把各设备的时间、电量%、电压、充放电状态追加到 `battery_history.csv`，便于长期统计使用与续航。
 - **双语界面** —— 中文 / English，默认跟随系统区域，可在运行时切换。
 - **别名** —— 给任意设备起一个自定义显示名。

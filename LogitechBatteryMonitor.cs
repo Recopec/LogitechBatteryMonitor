@@ -11,7 +11,7 @@ namespace LogitechBatteryMonitor
     class Program : ApplicationContext
     {
         // 应用版本号。单一来源：关于框等处统一引用，发版时只改这一处。
-        const string APP_VERSION = "1.1.0";
+        const string APP_VERSION = "1.2.0";
 
         // ==========================================
         // --- Win32 P/Invoke 声明 ---
@@ -110,6 +110,18 @@ namespace LogitechBatteryMonitor
         // ==========================================
         // --- 嵌套数据结构与成员变量 ---
         // ==========================================
+        // 充电状态四态。依据 g-web 对 0x1F20 状态字节的按位解析：
+        //   bit0(0x01)=在线/放电 bit1(0x02)=充电中 bit2(0x04)=充电完成 bit3(0x08)=充电故障
+        // 旧的布尔 IsCharging 无法区分“充电中”与“已充满”——满电时状态字节为 0x07，bit1 仍为 1，
+        // 会被误判为一直充电。改用枚举干净表达多态。
+        enum ChargeState
+        {
+            Discharging,     // 放电中
+            Charging,        // 充电中
+            Full,            // 充电完成 (已充满)
+            ChargingFault,   // 充电故障/异常
+        }
+
         class LogiDevice
         {
             public string DevicePath;
@@ -120,7 +132,7 @@ namespace LogitechBatteryMonitor
             public string Tag;        // 接口短标签 (probeCache 的键)，用于回写别名到设备条目
             public int Soc;           // 电量百分比 (0-100)
             public int Voltage;       // 电压 (mV)，仅 0x1F20 / 0x1001 电压型特征有效，其余为 0
-            public bool IsCharging;
+            public ChargeState Charge; // 充电状态四态 (放电/充电中/已充满/充电故障)
             public bool Disconnected;  // 经去抖确认的断连状态：true=设备已关机/离线(dongle 仍回包但电压为失效残留值如 5mV)
             public bool WasDisconnected; // 上一轮经确认的断连状态，用于检测“断连→恢复”跳变并弹重连提示
             public bool RawDisconnected; // 本轮原始读数是否判为断连(未去抖)。供 PollBatteryStatus 做连续确认
@@ -134,6 +146,13 @@ namespace LogitechBatteryMonitor
             // 电压低于物理下限，如唤醒瞬间的 257mV)。展示/通知/历史统一引用此属性，
             // 既挡住确认断连，也挡住单帧脏读 (含设备硬消失后唤醒首帧，此时无上一轮 good 值可沿用)。
             public bool Offline { get { return Disconnected || RawDisconnected; } }
+
+            // 充电状态便利属性，减少消费点改动：
+            //   IsCharging   —— 是否正在充电 (充电中或满电涓流，能量正流入)。满电(Full)归为充电语义。
+            //   IsDischarging —— 是否在放电 (电量会下降)。仅放电警报、图标"最吃紧设备"选择用此判断。
+            // 充电故障(ChargingFault)既不算充电也不算放电，两个属性都为 false (异常态，单独处理)。
+            public bool IsCharging { get { return Charge == ChargeState.Charging || Charge == ChargeState.Full; } }
+            public bool IsDischarging { get { return Charge == ChargeState.Discharging; } }
         }
 
         private NotifyIcon trayIcon;
@@ -276,6 +295,8 @@ namespace LogitechBatteryMonitor
             { "bal_low_body",        new[] { "电量已跌至 {0}%！\n请及时接入充电器，以防关机。", "Battery dropped to {0}%!\nPlease charge soon to avoid shutdown." } },
             { "status_charging",     new[] { "充电中 (⚡)", "Charging (⚡)" } },
             { "status_discharging",  new[] { "放电中 (🔋)", "Discharging (🔋)" } },
+            { "status_full",         new[] { "已充满 (🔌)", "Fully Charged (🔌)" } },
+            { "status_fault",        new[] { "充电异常 (⚠)", "Charging Fault (⚠)" } },
             { "status_disconnected", new[] { "已断开", "Disconnected" } },
             // 别名对话框
             { "alias_none_title", new[] { "设置别名", "Set Alias" } },
@@ -295,8 +316,8 @@ namespace LogitechBatteryMonitor
             // 关于
             { "about_title", new[] { "关于", "About" } },
             { "about_body",  new[] {
-                "LogitechBatteryMonitor v{0}\n\n- 体积：~45 KB 原生编译\n- 协议：罗技 HID++ 2.0 与 Centurion (PRO X 2 等)\n- 功能：纯后台运行、动态电池图标、连接/重连弹窗、低电量提醒\n- 多设备、别名、可配置阈值与轮询间隔、中英双语\n\n协议实现参考开源项目 g-web 与 HeadsetControl，特此致谢。",
-                "LogitechBatteryMonitor v{0}\n\n- Size: ~45 KB native build\n- Protocol: Logitech HID++ 2.0 and Centurion (PRO X 2, etc.)\n- Features: background service, dynamic battery icon, connect/reconnect popup, low-battery alert\n- Multi-device, aliases, configurable threshold & poll interval, EN/中文\n\nProtocol implementation derived from the open-source g-web and HeadsetControl projects. Many thanks." } },
+                "LogitechBatteryMonitor v{0}\n\n- 体积：~45 KB 原生编译\n- 协议：罗技 HID++ 2.0 与 Centurion (PRO X 2 等)\n- 功能：纯后台运行、动态电池图标、连接/重连弹窗、低电量提醒、开机启动\n- 多设备、别名、可配置阈值与轮询间隔、中英双语\n\n协议实现参考开源项目 g-web 与 HeadsetControl，特此致谢。",
+                "LogitechBatteryMonitor v{0}\n\n- Size: ~45 KB native build\n- Protocol: Logitech HID++ 2.0 and Centurion (PRO X 2, etc.)\n- Features: background service, dynamic battery icon, connect/reconnect popup, low-battery alert, launch on startup\n- Multi-device, aliases, configurable threshold & poll interval, EN/中文\n\nProtocol implementation derived from the open-source g-web and HeadsetControl projects. Many thanks." } },
         };
 
         // 取当前语言的文案；支持 string.Format 占位符。键缺失时回退键名本身，便于发现遗漏。
@@ -507,7 +528,7 @@ namespace LogitechBatteryMonitor
                       .Append(CsvField(dev.DeviceName)).Append(',')
                       .Append(dev.Soc).Append(',')
                       .Append(dev.Voltage).Append(',')
-                      .Append(dev.IsCharging ? "Charging" : "Discharging")
+                      .Append(ChargeCsvToken(dev.Charge))
                       .Append("\r\n");
                 }
                 if (isNew)
@@ -591,7 +612,14 @@ namespace LogitechBatteryMonitor
                     int voltage = (response[4] << 8) | response[5];
                     byte status = response[6];
                     dev.Voltage = voltage;
-                    dev.IsCharging = (status & 0x02) != 0;
+                    // 0x1F20 状态字节按位解析 (依据 g-web BatteryStatus1f20)：
+                    //   bit3(0x08)=充电故障 bit2(0x04)=充电完成 bit1(0x02)=充电中 bit0(0x01)=放电
+                    // 按特异性从高到低判断：故障 > 完成 > 充电 > 放电。满电时字节为 0x07，
+                    // bit1 仍为 1，故必须先判 bit2 才能区分“已充满”与“充电中”。
+                    if ((status & 0x08) != 0) dev.Charge = ChargeState.ChargingFault;
+                    else if ((status & 0x04) != 0) dev.Charge = ChargeState.Full;
+                    else if ((status & 0x02) != 0) dev.Charge = ChargeState.Charging;
+                    else dev.Charge = ChargeState.Discharging;
                     dev.RawDisconnected = voltage < VoltageOfflineFloorMv; // 本帧原始判断；去抖确认在 PollBatteryStatus
                     dev.Soc = dev.RawDisconnected ? 0 : MapVoltageToSoc(voltage);
                 }
@@ -601,7 +629,9 @@ namespace LogitechBatteryMonitor
                     int voltage = (response[4] << 8) | response[5];
                     byte status = response[6];
                     dev.Voltage = voltage;
-                    dev.IsCharging = (status & 0x80) != 0; // bit7 表示充电中 (与 Solaar 一致)
+                    // 0x1001 (BatteryVoltage)：bit7 表示充电中 (与 Solaar 一致)。g-web 的
+                    // BatteryStatus1001 未定义“充电完成”位，故此特征只区分充电/放电两态。
+                    dev.Charge = (status & 0x80) != 0 ? ChargeState.Charging : ChargeState.Discharging;
                     dev.RawDisconnected = voltage < VoltageOfflineFloorMv; // 本帧原始判断；去抖确认在 PollBatteryStatus
                     dev.Soc = dev.RawDisconnected ? 0 : MapVoltageToSoc(voltage);
                 }
@@ -619,7 +649,9 @@ namespace LogitechBatteryMonitor
                         else dev.Soc = 5;
                     }
                     byte status = response[6];
-                    dev.IsCharging = status >= 1 && status <= 3;
+                    // 0x1004：g-web BatteryStatus1000 — 0=放电 1=充电 2=快满 3=已充满。
+                    // status==3 (Charged) 视为已充满，1/2 为充电中，其余放电。
+                    dev.Charge = MapStatus1000(status);
                 }
                 else if (dev.FeatureId == 0x1000)
                 {
@@ -627,7 +659,8 @@ namespace LogitechBatteryMonitor
                     dev.RawDisconnected = false; // 百分比型特征无电压失效问题
                     dev.Soc = response[4];
                     byte status = response[6];
-                    dev.IsCharging = status >= 1 && status <= 3;
+                    // 0x1000：同 BatteryStatus1000 语义，复用映射 (3=已充满，1/2=充电中，其余放电)
+                    dev.Charge = MapStatus1000(status);
                 }
 
                 return true;
@@ -1109,7 +1142,7 @@ namespace LogitechBatteryMonitor
             if (worstDevice != null)
             {
                 Icon oldIcon = trayIcon.Icon;
-                trayIcon.Icon = CreateBatteryIcon(worstDevice.Soc, worstDevice.IsCharging);
+                trayIcon.Icon = CreateBatteryIcon(worstDevice.Soc, worstDevice.Charge);
                 if (oldIcon != null && oldIcon != SystemIcons.Application)
                 {
                     oldIcon.Dispose();
@@ -1129,7 +1162,7 @@ namespace LogitechBatteryMonitor
             // 3. 处理各设备的首次连接通知、断连→恢复重连提示与低电量警告
             foreach (var dev in activeDevices)
             {
-                string statusStr = dev.IsCharging ? L("status_charging") : L("status_discharging");
+                string statusStr = ChargeStatusText(dev.Charge);
 
                 // 断连设备：不弹首次/重连/低电通知 (失效 0% 会误报)，仅记录本轮断连状态供下轮跳变检测。
                 // 低电标志一并复位，避免恢复后立刻重复弹历史低电警报。
@@ -1323,15 +1356,22 @@ namespace LogitechBatteryMonitor
         // ==========================================
         // --- 动态图标绘制算法 ---
         // ==========================================
-        private Icon CreateBatteryIcon(int soc, bool isCharging)
+        private Icon CreateBatteryIcon(int soc, ChargeState state)
         {
             using (Bitmap bmp = new Bitmap(16, 16))
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
 
+                bool charging = state == ChargeState.Charging;
+                bool full = state == ChargeState.Full;
+                bool fault = state == ChargeState.ChargingFault;
+
+                // 主题色：故障橙、充电黄、满电绿、放电按阈值红/绿
                 Color themeColor;
-                if (isCharging) themeColor = Color.Yellow;
+                if (fault) themeColor = Color.Orange;
+                else if (charging) themeColor = Color.Yellow;
+                else if (full) themeColor = Color.LimeGreen;
                 else if (soc <= lowBatteryThreshold) themeColor = Color.Red;
                 else themeColor = Color.LimeGreen;
 
@@ -1347,8 +1387,9 @@ namespace LogitechBatteryMonitor
                     g.FillRectangle(brush, 13, 6, 2, 3);
                 }
 
-                // 3. 画电量填充
-                int fillWidth = (int)Math.Round(10.0 * soc / 100.0);
+                // 3. 画电量填充。满电强制画满格 (设备报的 SOC 可能略低于 100，但状态已是已充满)
+                int fillSoc = full ? 100 : soc;
+                int fillWidth = (int)Math.Round(10.0 * fillSoc / 100.0);
                 if (fillWidth > 0)
                 {
                     if (fillWidth > 10) fillWidth = 10;
@@ -1358,8 +1399,8 @@ namespace LogitechBatteryMonitor
                     }
                 }
 
-                // 4. 充电状态下绘制一个小闪电 (⚡)
-                if (isCharging)
+                // 4a. 充电中 / 充电故障：绘制小闪电 (⚡)。故障态用橙色主题已表达异常。
+                if (charging || fault)
                 {
                     PointF[] lightningPoints = new PointF[] {
                         new PointF(7, 1),
@@ -1376,6 +1417,19 @@ namespace LogitechBatteryMonitor
                     using (Pen borderPen = new Pen(Color.Black, 0.5f))
                     {
                         g.DrawPolygon(borderPen, lightningPoints);
+                    }
+                }
+
+                // 4b. 满电：绘制一个对勾 (✓) 表示已充满，区别于充电中的闪电
+                if (full)
+                {
+                    using (Pen checkPen = new Pen(Color.Black, 1.5f))
+                    {
+                        g.DrawLines(checkPen, new PointF[] {
+                            new PointF(3, 8),
+                            new PointF(6, 11),
+                            new PointF(11, 5)
+                        });
                     }
                 }
 
@@ -2003,7 +2057,7 @@ namespace LogitechBatteryMonitor
                 {
                     dev.Voltage = 0;
                     dev.Soc = 0;
-                    dev.IsCharging = false;
+                    dev.Charge = ChargeState.Discharging;
                     dev.RawDisconnected = true;
                     return true;
                 }
@@ -2016,7 +2070,9 @@ namespace LogitechBatteryMonitor
                     if (level > 100) level = 100;
                     dev.Voltage = 0; // Centurion 给的是百分比，无电压
                     dev.Soc = level;
-                    dev.IsCharging = resp[12] == 0x02;
+                    // Centurion 充电字节：已知 0x02=充电中。PRO X 2 是否上报独立的“充电完成”值
+                    // 尚无实测 (g-web 未覆盖 Centurion)，故保守按充电/放电两态；待观测到满电值再细分。
+                    dev.Charge = resp[12] == 0x02 ? ChargeState.Charging : ChargeState.Discharging;
                     dev.RawDisconnected = false;
                     return true;
                 }
@@ -2045,6 +2101,52 @@ namespace LogitechBatteryMonitor
             inBuf[0] = CENTURION_REPORT_ID;
             if (HidD_GetInputReport(handle, inBuf, (uint)CENTURION_FRAME)) return inBuf;
             return null;
+        }
+
+        // 把百分比型特征 (0x1000/0x1004) 的状态字节映射为 ChargeState。
+        // 依据 g-web BatteryStatus1000：0=放电 1=充电 2=快满(AlmostFull) 3=已充满(Charged)。
+        // 3 视为 Full；1/2 为 Charging；其余 (含 0 及错误码 4..7) 一律按放电处理。
+        private static ChargeState MapStatus1000(byte status)
+        {
+            if (status == 3) return ChargeState.Full;
+            if (status == 1 || status == 2) return ChargeState.Charging;
+            return ChargeState.Discharging;
+        }
+
+        // 电量历史 CSV 的状态列标识 (稳定英文，便于机读/绘图)。
+        private static string ChargeCsvToken(ChargeState s)
+        {
+            switch (s)
+            {
+                case ChargeState.Charging: return "Charging";
+                case ChargeState.Full: return "Full";
+                case ChargeState.ChargingFault: return "ChargingFault";
+                default: return "Discharging";
+            }
+        }
+
+        // 充电状态 -> 托盘 emoji
+        private static string ChargeEmoji(ChargeState s)
+        {
+            switch (s)
+            {
+                case ChargeState.Charging: return "⚡";
+                case ChargeState.Full: return "🔌";
+                case ChargeState.ChargingFault: return "⚠️";
+                default: return "🔋";
+            }
+        }
+
+        // 充电状态 -> 当前语言的状态文案
+        private string ChargeStatusText(ChargeState s)
+        {
+            switch (s)
+            {
+                case ChargeState.Charging: return L("status_charging");
+                case ChargeState.Full: return L("status_full");
+                case ChargeState.ChargingFault: return L("status_fault");
+                default: return L("status_discharging");
+            }
         }
 
         // ==========================================
