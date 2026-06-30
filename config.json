@@ -1,5 +1,5 @@
 {
-  "showVoltage": false,
+  "showVoltage": true,
   "lowBatteryThreshold": 10,
   "debugEnabled": true,
   "historyEnabled": true,

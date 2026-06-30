@@ -128,6 +128,11 @@ namespace LogitechBatteryMonitor
             public bool InitialNotified;
             public int FailCount;
             public int DeviceIndex;   // HID++ 设备通道索引 (直连 0xFF，接收器子设备 1..6)
+
+            // 本帧读数是否不可采信：已确认断连 (Disconnected) 或本帧原始脏读 (RawDisconnected，
+            // 电压低于物理下限，如唤醒瞬间的 257mV)。展示/通知/历史统一引用此属性，
+            // 既挡住确认断连，也挡住单帧脏读 (含设备硬消失后唤醒首帧，此时无上一轮 good 值可沿用)。
+            public bool Offline { get { return Disconnected || RawDisconnected; } }
         }
 
         private NotifyIcon trayIcon;
@@ -401,17 +406,12 @@ namespace LogitechBatteryMonitor
                     // 避免误报“0% 低电量”和“断开→重连”闪烁。恢复正常读数则立即清零、解除断连。
                     if (scan.RawDisconnected)
                     {
+                        // 本帧原始判为断连 (电压低于物理下限的失效读数)。连续达到阈值才确认 Disconnected。
+                        // 单帧脏读 (尚未确认) 期间不必沿用上一帧好值：展示/通知/历史均按 Offline
+                        // (=Disconnected || RawDisconnected) 拦截，脏读帧只会短暂显示“已断开🔌”，下一帧
+                        // 有效读数即恢复。代价是唤醒瞬间托盘可能闪一下断连，换来逻辑简单、不依赖 existing。
                         scan.DisconnectStreak++;
                         scan.Disconnected = scan.DisconnectStreak >= DisconnectConfirmRounds;
-
-                        // 尚未确认断连 (单帧脏读) 期间：不采信本帧的失效 0%/脏电压，
-                        // 沿用上一轮的有效读数，避免脏读那一帧触发“0% 低电量”误报、闪烁与污染历史。
-                        if (!scan.Disconnected && existing != null)
-                        {
-                            scan.Soc = existing.Soc;
-                            scan.Voltage = existing.Voltage;
-                            scan.IsCharging = existing.IsCharging;
-                        }
                     }
                     else
                     {
@@ -497,7 +497,7 @@ namespace LogitechBatteryMonitor
                 string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 foreach (var dev in devices)
                 {
-                    if (dev.Disconnected) continue; // 断连设备的失效 0%/电压不写入历史，避免污染标定曲线
+                    if (dev.Offline) continue; // 断连/本帧脏读的失效 0%/电压不写入历史，避免污染标定曲线
                     sb.Append(now).Append(',')
                       .Append(CsvField(dev.DeviceName)).Append(',')
                       .Append(dev.Soc).Append(',')
@@ -1034,7 +1034,14 @@ namespace LogitechBatteryMonitor
         {
             if (activeDevices.Count == 0)
             {
+                // 与下方两处图标赋值一致：先存旧 Icon、换上新图标后再 Dispose，
+                // 否则每一轮“无设备”轮询都会泄漏一个 Icon 的 GDI 句柄 (设备长期离线时会累积)。
+                Icon oldIcon = trayIcon.Icon;
                 trayIcon.Icon = CreateStaticIcon(Color.Gray);
+                if (oldIcon != null && oldIcon != SystemIcons.Application)
+                {
+                    oldIcon.Dispose();
+                }
                 trayIcon.Text = L("tray_no_device");
                 return;
             }
@@ -1045,9 +1052,9 @@ namespace LogitechBatteryMonitor
             foreach (var dev in activeDevices)
             {
                 string line;
-                if (dev.Disconnected)
+                if (dev.Offline)
                 {
-                    // 设备已关机/离线：隐藏失效电压与百分比，仅显示断连文案
+                    // 设备已关机/离线 (含本帧脏读)：隐藏失效电压与百分比，仅显示断连文案
                     line = dev.DeviceName + ":" + L("status_disconnected") + "[🔌]";
                 }
                 else
@@ -1074,7 +1081,7 @@ namespace LogitechBatteryMonitor
             LogiDevice worstDevice = null;
             foreach (var dev in activeDevices)
             {
-                if (dev.Disconnected)
+                if (dev.Offline)
                 {
                     continue;
                 }
@@ -1127,6 +1134,16 @@ namespace LogitechBatteryMonitor
                 {
                     dev.WasDisconnected = true;
                     dev.LowBatteryNotified = false;
+                    continue;
+                }
+
+                // 本帧脏读 (RawDisconnected 但尚未去抖确认 Disconnected)：电压低于物理下限 (如 257mV)，
+                // 是无线设备唤醒瞬间的失效读数，本帧任何字段都不可信。整条跳过——不弹首次/重连/低电通知、
+                // 不污染历史。关键：不动 InitialNotified (下一帧有效读数仍能正常弹“已连接”)，也不设
+                // WasDisconnected (单帧脏读不算“断连”，避免误报重连)。覆盖设备硬消失→唤醒重现 (existing==null)
+                // 时第一帧脏读同时误弹“已连接 0%”+“低电量 0%”的问题。
+                if (dev.RawDisconnected)
+                {
                     continue;
                 }
 
@@ -1962,7 +1979,7 @@ namespace LogitechBatteryMonitor
         // 常量 FEATURE_CENTURION / CENTURION_FRAME / CENTURION_REPORT_ID 在成员变量区声明。
 
         // 向 Centurion 端点发一次电量请求并读取响应。成功时把电量/充电/在线状态写入 dev，返回 true。
-        // 关机包 → dev.Disconnected=true 返回 true (视为成功读到“已关机”状态)。
+        // 关机包 → dev.RawDisconnected=true 返回 true (视为成功读到“已关机”状态，去抖确认在 PollBatteryStatus)。
         // 写失败/读不到有效响应 → 返回 false (上层按采样失败处理)。
         private bool ReadCenturionBattery(IntPtr handle, LogiDevice dev)
         {
