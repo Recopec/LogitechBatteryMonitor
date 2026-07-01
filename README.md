@@ -6,6 +6,12 @@ A tiny, native Windows system-tray tool that monitors the battery level of wirel
 
 Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are supported through Logitech's vendor-specific *Centurion* protocol — the same channel G HUB uses — so their battery percentage shows up too.
 
+## Screenshots
+
+| Tray tooltip | Connect notification | Right-click menu |
+|---|---|---|
+| ![Tray tooltip](screenshots/tray-tooltip.jpg) | ![Connect notification](screenshots/notification.jpg) | ![Right-click menu](screenshots/context-menu.jpg) |
+
 ## Features
 
 - **System-tray battery monitor** — live battery icon that adapts to the most urgent (lowest, discharging) device.
@@ -13,6 +19,7 @@ Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are su
 - **First-connect notification** — a balloon pops when a device is detected.
 - **Reconnect notification** — a balloon pops when a device comes back after being disconnected (e.g. powered off then on).
 - **Low-battery alert** — a balloon warns when a discharging device drops to or below your threshold.
+- **Fully-charged notification** — a balloon pops once when a charging device reaches full, so you know you can unplug it. It won't repeat while the device stays on the charger.
 - **Charge-state detection** — the icon and tooltip distinguish four states: discharging (🔋), charging (⚡), fully charged (🔌), and charging fault (⚠️). Decoded per-device: voltage-type headsets (`0x1F20`) use the bit-wise status byte g-web documents; percentage-type devices (`0x1004`/`0x1000`) use the status enum (3 = charged); the PRO X 2 Centurion protocol uses `packet[12]` (`0x02` = charging, `0x03` = full, measured on real hardware).
 - **Remembered device locations** — the first successful probe of a device's port/channel/feature is persisted to `config.json`; on later runs (and restarts) the battery is read directly from the remembered location, with no re-probing. A sleeping device is still remembered — it reads back automatically once it wakes.
 - **Configurable** — low-battery threshold, poll interval, voltage display, and UI language are all adjustable from the tray menu.
@@ -73,7 +80,7 @@ Settings live in `config.json` next to the executable. It is created automatical
 ```json
 {
   "showVoltage": false,
-  "lowBatteryThreshold": 20,
+  "lowBatteryThreshold": 8,
   "debugEnabled": false,
   "historyEnabled": false,
   "pollIntervalSec": 60,
@@ -94,7 +101,7 @@ Settings live in `config.json` next to the executable. It is created automatical
 |---|---|
 | `showVoltage` | Show voltage (mV) in the tray tooltip (voltage-type features only). |
 | `lowBatteryThreshold` | Low-battery alert level, integer 1–99 (%). |
-| `debugEnabled` | Write `battery_debug.txt`. Off by default; turn on only to troubleshoot. |
+| `debugEnabled` | Write `battery_debug.log`. Off by default; turn on only to troubleshoot. |
 | `historyEnabled` | Write `battery_history.csv` (one row per poll). Off by default. |
 | `pollIntervalSec` | Battery poll interval, integer 5–3600 (seconds). |
 | `language` | `en` or `zh`. Defaults to the system locale if absent. |
@@ -107,7 +114,7 @@ The `devices` keys are short interface tags like `pid_c539 mi_02 col02`:
 
 ## Debugging
 
-If a device isn't detected, enable **Debug Log** from the tray menu (or set `"debugEnabled": true`). A `battery_debug.txt` is written next to the executable, accumulating across runs (auto-trimmed past ~2 MB). Each enumeration is logged as a tree, one interface per line, with round-trip latency for each probe.
+If a device isn't detected, enable **Debug Log** from the tray menu (or set `"debugEnabled": true`). A `battery_debug.log` is written next to the executable, accumulating across runs (auto-trimmed past ~2 MB). Each enumeration is logged as a tree, one interface per line, with round-trip latency for each probe.
 
 ## Battery History
 
@@ -131,6 +138,25 @@ timestamp,name,percent,voltage_mV,status
 This tool stands on the shoulders of the **[g-web](../demo)** project, whose WebHID implementation reverse-engineered and validated the Logitech HID++ battery protocol — the feature codes (`0x1F20` / `0x1004` / `0x1001` / `0x1000`), the voltage→percentage mapping, the device-name (`0x0005`) and device-info (`0x0003`) features, and the receiver child-device model. This native port would not exist without that groundwork. Thank you, g-web.
 
 The **G PRO X 2 LIGHTSPEED** support — Logitech's vendor-specific *Centurion* protocol (battery request/response frame layout, report ID `0x51`) — was derived from the open-source **[HeadsetControl](https://github.com/Sapd/HeadsetControl)** project (GPL-2.0). Thank you, HeadsetControl.
+
+## Changelog
+
+### v1.4.0 — 2026-07-01
+- **Full-charge notification** — a balloon pops once when a device finishes charging (transitions from charging to full); it does not repeat while the device sits full.
+- Default low-battery threshold lowered from 20% to 8%.
+- Debug log renamed from `battery_debug.txt` to `battery_debug.log`.
+
+### v1.3.0 — 2026-07-01
+- **Charge-state detection** — the icon and tooltip now distinguish four states: discharging (🔋), charging (⚡), fully charged (🔌), and charging fault (⚠️), decoded per device and confirmed on real hardware.
+- **Launch on startup** — opt-in toggle from the tray menu, via the per-user registry Run key, self-healing the path if the executable moves.
+- Fixed a tray-icon GDI handle leak on no-device polls; removed legacy alias migration and voltage-table code.
+
+### v1.1.0 — 2026-06-30
+- **G PRO X 2 LIGHTSPEED support** — battery via Logitech's vendor-specific *Centurion* protocol.
+- Disconnect/reconnect debounce to filter wake-up glitches; voltage-table recalibration; slimmer battery-history CSV.
+
+### v1.0.0 — 2026-06-30
+- Initial release — system-tray battery monitor for wireless Logitech devices over HID++, multi-device, low-battery alerts, aliases, configurable threshold and poll interval, bilingual UI.
 
 ## License
 
@@ -156,7 +182,8 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 - **首次连接通知** —— 检测到设备时弹出气泡。
 - **重连通知** —— 设备断开后重新连上（如关机再开机）时弹出气泡。
 - **低电量预警** —— 放电设备电量跌到阈值及以下时弹气泡提醒。
-- **充放电识别** —— 图标与提示会区分充电 / 放电状态。
+- **充满通知** —— 充电中的设备充满时弹一次气泡，提示可以拔下充电线；只要还在充电器上就不重复弹。
+- **充放电识别** —— 图标与提示会区分四种状态：放电中（🔋）、充电中（⚡）、已充满（🔌）、充电异常（⚠️）。
 - **记住设备位置** —— 首次成功探测到的端口 / 通道 / 特征会持久化到 `config.json`；之后（含重启）直接按记录的位置读电量，不再重复探测。设备休眠也会记着——唤醒后自动读上。
 - **可配置** —— 低电量阈值、轮询间隔、电压显示、界面语言，都能在托盘菜单里调。
 - **开机启动** —— 托盘菜单一键开关。通过当前用户的注册表 `Run` 项实现（无需管理员权限）；exe 被移动后下次启动会自动校正路径。
@@ -209,7 +236,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:Logi
 ```json
 {
   "showVoltage": false,
-  "lowBatteryThreshold": 20,
+  "lowBatteryThreshold": 8,
   "debugEnabled": false,
   "historyEnabled": false,
   "pollIntervalSec": 60,
@@ -230,7 +257,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:Logi
 |---|---|
 | `showVoltage` | 托盘提示里显示电压 (mV)（仅电压型特征有数据）。 |
 | `lowBatteryThreshold` | 低电量报警阈值，整数 1–99（%）。 |
-| `debugEnabled` | 是否写 `battery_debug.txt`。默认关闭，排障时再开。 |
+| `debugEnabled` | 是否写 `battery_debug.log`。默认关闭，排障时再开。 |
 | `historyEnabled` | 是否写 `battery_history.csv`（每轮采样一行）。默认关闭。 |
 | `pollIntervalSec` | 电量轮询间隔，整数 5–3600（秒）。 |
 | `language` | `zh` 或 `en`。缺省时跟随系统区域。 |
@@ -243,7 +270,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:Logi
 
 ## 排障
 
-设备识别不出来时，在托盘菜单开启 **调试日志**（或设 `"debugEnabled": true`）。exe 同目录会写出 `battery_debug.txt`，跨启动累积（超过约 2 MB 自动截断）。每轮枚举以树状记录，一个接口一行，并标出每次探测的往返延迟。
+设备识别不出来时，在托盘菜单开启 **调试日志**（或设 `"debugEnabled": true`）。exe 同目录会写出 `battery_debug.log`，跨启动累积（超过约 2 MB 自动截断）。每轮枚举以树状记录，一个接口一行，并标出每次探测的往返延迟。
 
 ## 电量历史
 
@@ -269,6 +296,25 @@ timestamp,name,percent,voltage_mV,status
 本工具站在 **[g-web](../demo)** 项目的肩膀上。正是它的 WebHID 实现逆向并验证了罗技 HID++ 电量协议——特征码（`0x1F20` / `0x1004` / `0x1001` / `0x1000`）、电压→百分比映射表、设备名（`0x0005`）与设备信息（`0x0003`）特征、以及接收器子设备模型。没有那份前期工作，就没有这个原生移植版。感谢 g-web。
 
 **G PRO X 2 LIGHTSPEED** 的支持——罗技私有的 *Centurion* 协议（电量请求/响应帧格式、报告 ID `0x51`）——复刻自开源项目 **[HeadsetControl](https://github.com/Sapd/HeadsetControl)**（GPL-2.0）。感谢 HeadsetControl。
+
+## 更新日志
+
+### v1.4.0 — 2026-07-01
+- **充满提醒** —— 设备充电完成（从充电中跳变为已充满）时弹一次气泡；满电停留期间不重复弹。
+- 默认低电量阈值由 20% 下调为 8%。
+- 调试日志文件由 `battery_debug.txt` 改名为 `battery_debug.log`。
+
+### v1.3.0 — 2026-07-01
+- **充电状态识别** —— 图标与提示区分四态：放电中（🔋）、充电中（⚡）、已充满（🔌）、充电异常（⚠️），按设备各自解析并经实机确认。
+- **开机启动** —— 托盘菜单可选开关，通过当前用户注册表 `Run` 项实现，exe 移动后自动校正路径。
+- 修复无设备轮询时的托盘图标 GDI 句柄泄漏；移除遗留的别名迁移与旧电压表代码。
+
+### v1.1.0 — 2026-06-30
+- **G PRO X 2 LIGHTSPEED 支持** —— 通过罗技私有 *Centurion* 协议读电量。
+- 断连/重连去抖，滤掉唤醒瞬间的脏读；重新标定电压表；精简电量历史 CSV。
+
+### v1.0.0 — 2026-06-30
+- 首个版本 —— 通过 HID++ 监控罗技无线设备电量的系统托盘工具，支持多设备、低电量预警、别名、可配置阈值与轮询间隔、中英双语。
 
 ## 许可
 

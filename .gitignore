@@ -1,7 +1,8 @@
 # Sensitive / generated data
-battery_debug.txt
+battery_debug.log
 battery_history.csv
 *.txt
+*.log
 *.csv
 
 # Build artifacts from diagnostic probes (source .cs kept, compiled .exe ignored)

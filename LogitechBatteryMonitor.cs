@@ -7,23 +7,36 @@ using System.Collections.Generic;
 using Microsoft.Win32;
 using System.Reflection;
 
-// 程序集元数据：让生成的 exe 在「属性 → 详细信息」里显示产品名、描述、版本，
-// 而非空白与 0.0.0.0。版本与下方 APP_VERSION 保持一致，发版时一并更新。
+// 程序集元数据：让生成的 exe 在「属性 → 详细信息」里显示产品名、描述、版本，而非空白与 0.0.0.0。
+// 版本号唯一真相源：只有下面这一条 AssemblyVersion。发版时只改这一行，
+// exe 的文件版本会由编译器自动用它兜底填充，运行时的 APP_VERSION 也从它读取。
 [assembly: AssemblyTitle("LogitechBatteryMonitor")]
 [assembly: AssemblyProduct("LogitechBatteryMonitor")]
 [assembly: AssemblyDescription("Lightweight system-tray battery monitor for wireless Logitech devices")]
 [assembly: AssemblyCompany("LogitechBatteryMonitor contributors")]
 [assembly: AssemblyCopyright("Copyright (C) 2026, GPL-2.0")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
-[assembly: AssemblyInformationalVersion("1.3.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 namespace LogitechBatteryMonitor
 {
     class Program : ApplicationContext
     {
-        // 应用版本号。单一来源：关于框等处统一引用，发版时只改这一处。
-        const string APP_VERSION = "1.3.0";
+        // 应用版本号。唯一真相源是上面的 [assembly: AssemblyVersion]——这里在运行时读取它，
+        // 格式化成「主.次.修订」三段 (丢掉第四段 revision)。发版只改 AssemblyVersion 那一行，此处自动跟随。
+        static readonly string APP_VERSION = GetAppVersion();
+
+        static string GetAppVersion()
+        {
+            try
+            {
+                Version v = Assembly.GetExecutingAssembly().GetName().Version;
+                return v == null ? "?" : v.Major + "." + v.Minor + "." + v.Build;
+            }
+            catch
+            {
+                return "?";
+            }
+        }
 
         // ==========================================
         // --- Win32 P/Invoke 声明 ---
@@ -151,6 +164,8 @@ namespace LogitechBatteryMonitor
             public int DisconnectStreak; // 连续判为断连的轮次数。达到阈值才确认 Disconnected，滤掉唤醒瞬间单帧脏读
             public bool LowBatteryNotified;
             public bool InitialNotified;
+            public bool WasCharging;    // 上一轮是否处于充电中(Charging)。用于检测“充电中→已充满”跳变弹一次充满提醒
+            public bool FullNotified;   // 本次充满提醒是否已弹过，防止满电停留时每轮重复弹窗；离开满电态时复位
             public int FailCount;
             public int DeviceIndex;   // HID++ 设备通道索引 (直连 0xFF，接收器子设备 1..6)
 
@@ -195,10 +210,10 @@ namespace LogitechBatteryMonitor
         private MenuItem showVoltageMenuItem;
 
         // 用户配置：低电量警报阈值 (百分比)，电量 <= 此值且放电时触发气泡警报。持久化到 config.json
-        private int lowBatteryThreshold = 20;
+        private int lowBatteryThreshold = 8;
         private MenuItem thresholdMenuItem;
 
-        // 用户配置：是否写出 battery_debug.txt 调试日志。release 默认关闭，排障时再开。持久化到 config.json
+        // 用户配置：是否写出 battery_debug.log 调试日志。release 默认关闭，排障时再开。持久化到 config.json
         // static：因为 LogDebug 是静态方法、且在 LoadConfig 之前就会被 Main 调用，需要尽早确定
         private static bool debugEnabled = false;
         private MenuItem debugMenuItem;
@@ -305,6 +320,8 @@ namespace LogitechBatteryMonitor
             { "bal_reconnected_body",  new[] { "{0} 已恢复连接。\n当前电量: {1}% [{2}]", "{0} is back online.\nBattery: {1}% [{2}]" } },
             { "bal_low_title",       new[] { "{0} 低电量警报", "{0} Low Battery" } },
             { "bal_low_body",        new[] { "电量已跌至 {0}%！\n请及时接入充电器，以防关机。", "Battery dropped to {0}%!\nPlease charge soon to avoid shutdown." } },
+            { "bal_full_title",      new[] { "{0} 已充满", "{0} Fully Charged" } },
+            { "bal_full_body",       new[] { "{0} 已充满电，可以拔下充电线了。", "{0} is fully charged. You can unplug it now." } },
             { "status_charging",     new[] { "充电中 (⚡)", "Charging (⚡)" } },
             { "status_discharging",  new[] { "放电中 (🔋)", "Discharging (🔋)" } },
             { "status_full",         new[] { "已充满 (🔌)", "Fully Charged (🔌)" } },
@@ -426,6 +443,10 @@ namespace LogitechBatteryMonitor
                     scan.InitialNotified = existing.InitialNotified;
                     scan.LowBatteryNotified = existing.LowBatteryNotified;
                     scan.FailCount = existing.FailCount;
+                    // 充电态跨轮延续：上一轮是否在充电、充满提醒是否已弹，都从 existing 继承，
+                    // 否则每轮 new 的 scan 都把它们重置，导致“充电中→充满”跳变检测不到、或满电时每轮重复弹。
+                    scan.WasCharging = existing.WasCharging;
+                    scan.FullNotified = existing.FullNotified;
                     // 断连状态需跨轮延续：上一轮确认的断连状态、连续断连计数、以及“曾断连”标志
                     // 都从 existing 继承。WasDisconnected 必须继承——否则每轮 new 的 scan 都把它重置为
                     // false，导致“断连→恢复”跳变在恢复那一轮检测不到，重连提示不弹 (关机→开机场景)。
@@ -1208,6 +1229,18 @@ namespace LogitechBatteryMonitor
                 }
                 dev.WasDisconnected = false;
 
+                // 充电中→已充满跳变：上一轮在充电、本轮报已充满，弹一次充满提醒。
+                // 用 WasCharging (仅 Charging 态，不含 Full) 判定跳变；FullNotified 防满电停留时每轮重复弹，
+                // 离开满电态即复位，使下一次充满仍能提醒。设备接入即为 Full (WasCharging=false) 不弹。
+                bool isFull = dev.Charge == ChargeState.Full;
+                if (isFull && dev.WasCharging && !dev.FullNotified)
+                {
+                    trayIcon.ShowBalloonTip(3000, L("bal_full_title", dev.DeviceName), L("bal_full_body", dev.DeviceName), ToolTipIcon.Info);
+                    dev.FullNotified = true;
+                }
+                if (!isFull) dev.FullNotified = false;
+                dev.WasCharging = dev.Charge == ChargeState.Charging; // 记录本轮是否充电，供下轮检测跳变
+
                 // 低电警报 (阈值可配置)
                 if (dev.Soc <= lowBatteryThreshold && !dev.IsCharging)
                 {
@@ -1344,7 +1377,7 @@ namespace LogitechBatteryMonitor
             if (!debugEnabled) return;
             try
             {
-                string logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery_debug.txt");
+                string logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "battery_debug.log");
                 // 始终追加，跨启动累积历史；启动横幅作为分隔线留在同一份连续日志里。
                 // 防止无限增长：超过 2MB 时丢弃旧内容，只保留尾部约 1MB。
                 try
@@ -1566,7 +1599,7 @@ namespace LogitechBatteryMonitor
                 showVoltage = cfg.showVoltage;
                 debugEnabled = cfg.debugEnabled;
                 historyEnabled = cfg.historyEnabled;
-                // 阈值合法区间 1..99，超出或缺省 (0) 时回退默认 20
+                // 阈值合法区间 1..99，超出或缺省 (0) 时回退字段初始默认值 (8)
                 if (cfg.lowBatteryThreshold >= 1 && cfg.lowBatteryThreshold <= 99)
                 {
                     lowBatteryThreshold = cfg.lowBatteryThreshold;
