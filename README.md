@@ -13,7 +13,7 @@ Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are su
 - **First-connect notification** — a balloon pops when a device is detected.
 - **Reconnect notification** — a balloon pops when a device comes back after being disconnected (e.g. powered off then on).
 - **Low-battery alert** — a balloon warns when a discharging device drops to or below your threshold.
-- **Charging detection** — the icon and tooltip reflect charging vs. discharging state.
+- **Charge-state detection** — the icon and tooltip distinguish four states: discharging (🔋), charging (⚡), fully charged (🔌), and charging fault (⚠️). Decoded per-device: voltage-type headsets (`0x1F20`) use the bit-wise status byte g-web documents; percentage-type devices (`0x1004`/`0x1000`) use the status enum (3 = charged); the PRO X 2 Centurion protocol uses `packet[12]` (`0x02` = charging, `0x03` = full, measured on real hardware).
 - **Remembered device locations** — the first successful probe of a device's port/channel/feature is persisted to `config.json`; on later runs (and restarts) the battery is read directly from the remembered location, with no re-probing. A sleeping device is still remembered — it reads back automatically once it wakes.
 - **Configurable** — low-battery threshold, poll interval, voltage display, and UI language are all adjustable from the tray menu.
 - **Launch on startup** *(opt-in, off by default)* — toggle from the tray menu to start with Windows. Uses the per-user registry Run key (no admin rights), and self-heals the path if the executable is moved.
@@ -35,6 +35,24 @@ These have been verified to report battery on real hardware. Other Logitech HID+
 | G933 Gaming Wireless Headset | Lightspeed receiver | HID++ `0x1F20` (voltage) |
 | G903 LIGHTSPEED Wireless Mouse w/ HERO | Lightspeed receiver | HID++ `0x1001` (voltage) |
 | PRO X 2 LIGHTSPEED Headset | Lightspeed receiver | Centurion (vendor-specific) |
+
+### Charge-state behavior (measured)
+
+Charge state is reported per device and shown as a distinct icon and label:
+charging (⚡), full / charging-complete (🔌), discharging (🔋), and charging-fault (⚠️).
+How each device signals "full" was confirmed on real hardware:
+
+- **G933 (HID++ `0x1F20`)** — the status byte is bit-encoded (bit0 online, bit1 charging,
+  bit2 charging-complete, bit3 fault). A fully-charged headset reports `0x07`, which is
+  decoded as **Full** and held steadily while it stays on the charger.
+- **PRO X 2 (Centurion)** — the charge byte at `packet[12]` was measured on real hardware
+  as `0x00` discharging, `0x02` charging, and `0x03` once full (any other value falls back
+  to discharging). Note: the upstream HeadsetControl source labels charging as `0x01`, which
+  does **not** match this hardware — Centurion status encoding varies by firmware, so the
+  values above are what was actually observed here, not copied from upstream.
+
+Low-battery alerts only fire while genuinely discharging, so a full or charging device
+never warns.
 
 ## Build
 
@@ -96,18 +114,17 @@ If a device isn't detected, enable **Debug Log** from the tray menu (or set `"de
 Enable **Battery History Log** from the tray menu (or set `"historyEnabled": true`). Off by default. When on, every poll appends one row per device to `battery_history.csv` next to the executable, so you can chart usage time against battery level over days. The file is UTF-8 with a BOM (opens cleanly in Excel) and accumulates indefinitely (not trimmed).
 
 ```csv
-timestamp,name,model,percent,voltage_mV,status
-2026-06-30 08:01:12,G903,G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO,90,3900,Discharging
+timestamp,name,percent,voltage_mV,status
+2026-06-30 08:01:12,G903,90,3900,Discharging
 ```
 
 | Column | Meaning |
 |---|---|
 | `timestamp` | Local time of the sample (`yyyy-MM-dd HH:mm:ss`). |
 | `name` | Display name (alias if set, else model name). |
-| `model` | Full model name reported by the device. |
 | `percent` | Battery percentage (0–100). |
 | `voltage_mV` | Voltage in mV for voltage-type features; `0` for percentage-type devices. |
-| `status` | `Charging` or `Discharging`. |
+| `status` | `Charging`, `Discharging`, `Full` (charging complete), or `ChargingFault`. |
 
 ## Acknowledgements
 
@@ -163,6 +180,15 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 | Logitech G PRO X 2 LIGHTSPEED | 无线耳机 | Centurion（厂商私有，仅百分比） |
 
 欢迎反馈你测试过的设备，以扩充此列表。
+
+### 充电状态行为（实测）
+
+充电状态按设备各自上报，并以独立的图标与文案展示：充电中（⚡）、已充满 / 充电完成（🔌）、放电中（🔋）、充电异常（⚠️）。各设备如何表达「充满」均经实机确认：
+
+- **G933（HID++ `0x1F20`）** —— 状态字节是按位编码（bit0 在线、bit1 充电、bit2 充电完成、bit3 故障）。充满时上报 `0x07`，解析为 **充满**，且只要还在充电器上就稳定保持。
+- **PRO X 2（Centurion）** —— 充电字节 `packet[12]` 全部实测确认：放电中 `0x00`、充电中 `0x02`、充满 `0x03`（其余未知值兜底按放电）。注意：上游 HeadsetControl 源码把充电标为 `0x01`，与本机**不符**——Centurion 状态字节编码因固件而异，上面的值是本机实测所得，并非照搬上游。
+
+低电量预警只在确实放电时触发，所以充满或充电中的设备不会误报。
 
 ## 编译
 

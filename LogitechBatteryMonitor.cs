@@ -5,13 +5,25 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Collections.Generic;
 using Microsoft.Win32;
+using System.Reflection;
+
+// 程序集元数据：让生成的 exe 在「属性 → 详细信息」里显示产品名、描述、版本，
+// 而非空白与 0.0.0.0。版本与下方 APP_VERSION 保持一致，发版时一并更新。
+[assembly: AssemblyTitle("LogitechBatteryMonitor")]
+[assembly: AssemblyProduct("LogitechBatteryMonitor")]
+[assembly: AssemblyDescription("Lightweight system-tray battery monitor for wireless Logitech devices")]
+[assembly: AssemblyCompany("LogitechBatteryMonitor contributors")]
+[assembly: AssemblyCopyright("Copyright (C) 2026, GPL-2.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
 
 namespace LogitechBatteryMonitor
 {
     class Program : ApplicationContext
     {
         // 应用版本号。单一来源：关于框等处统一引用，发版时只改这一处。
-        const string APP_VERSION = "1.2.0";
+        const string APP_VERSION = "1.3.0";
 
         // ==========================================
         // --- Win32 P/Invoke 声明 ---
@@ -1095,7 +1107,7 @@ namespace LogitechBatteryMonitor
                 }
                 else
                 {
-                    string icon = dev.IsCharging ? "⚡" : "🔋";
+                    string icon = ChargeEmoji(dev.Charge);
                     line = dev.DeviceName + ":" + dev.Soc + "%";
                     if (showVoltage && dev.Voltage > 0)
                     {
@@ -2070,10 +2082,24 @@ namespace LogitechBatteryMonitor
                     if (level > 100) level = 100;
                     dev.Voltage = 0; // Centurion 给的是百分比，无电压
                     dev.Soc = level;
-                    // Centurion 充电字节：已知 0x02=充电中。PRO X 2 是否上报独立的“充电完成”值
-                    // 尚无实测 (g-web 未覆盖 Centurion)，故保守按充电/放电两态；待观测到满电值再细分。
-                    dev.Charge = resp[12] == 0x02 ? ChargeState.Charging : ChargeState.Discharging;
+                    // Centurion 充电字节 packet[12]，本机 PRO X 2 三态全部实测确认：
+                    //   0x00 = 放电中，0x02 = 充电中，0x03 = 充满 (ChargingComplete)。兜底：其余未知值按放电。
+                    //   注：HeadsetControl 上游把充电写成 0x01 (与本机的 0x02 不符)，但其标注的
+                    //   0x03=full 经本机实测证实；Centurion 状态字节编码因固件而异，以本机实测为准。
+                    if (resp[12] == 0x02) dev.Charge = ChargeState.Charging;
+                    else if (resp[12] == 0x03) dev.Charge = ChargeState.Full;
+                    else dev.Charge = ChargeState.Discharging;
                     dev.RawDisconnected = false;
+                    // 调试诊断：开启调试日志时转储电量响应帧前 16 字节，便于排查不同固件/批次的
+                    // Centurion 充电字节取值 (LogDebug 内部已按 debugEnabled 开关，平时静默不写盘)。
+                    if (debugEnabled)
+                    {
+                        var sbHex = new System.Text.StringBuilder();
+                        int dumpLen = Math.Min(16, resp.Length);
+                        for (int di = 0; di < dumpLen; di++) sbHex.Append(resp[di].ToString("X2")).Append(' ');
+                        LogDebug("  [Centurion 报文] level=" + level + " p12=0x" + resp[12].ToString("X2")
+                            + " | " + sbHex.ToString().TrimEnd());
+                    }
                     return true;
                 }
                 // 其它包：继续读
