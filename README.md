@@ -69,7 +69,16 @@ The project is a single source file compiled with the .NET Framework C# compiler
 .\build.ps1
 ```
 
-This produces `LogitechBatteryMonitor.exe` — ~45 KB, lives entirely in the system tray.
+This produces `LogitechBatteryMonitor.exe` — ~50 KB, lives entirely in the system tray.
+
+### Release
+
+Push a version tag to trigger GitHub Actions to build and create a GitHub Release automatically:
+
+```bash
+git tag v1.5.1
+git push origin v1.5.1
+```
 
 ## Configuration
 
@@ -140,9 +149,11 @@ The default table is calibrated from a **fresh G933 battery** (test 202607011644
 > [!WARNING]
 > The table must have **exactly 100** entries, be strictly descending (each value < the previous), start at ≥4100, and end at ≤3320. Otherwise it is ignored and the default table is used.
 
-### Calibration scripts (not published)
+### Calibration scripts
 
-The `scripts/` directory in the repository contains standalone Python tools used to generate and validate the default voltage table from raw CSV test data. These are **test-time utilities only** — they are not part of the main program and are excluded from version control. If you want to use them for your own calibration, you'll find them in the source repository.
+The `tests/scripts/` directory contains Python tools for generating and validating the default voltage table from raw CSV test data. There is also a headset battery endurance test tool (link TBD) for recording your own discharge curves.
+
+Usage instructions are in each script's header — or just ask an AI to explain them.
 
 ## Debugging
 
@@ -267,7 +278,16 @@ This project is a derivative work of [g-web](https://github.com/yume-chan/g-web)
 .\build.ps1
 ```
 
-生成 `LogitechBatteryMonitor.exe`，约 45 KB，程序完全驻留在系统托盘。
+生成 `LogitechBatteryMonitor.exe`，约 50 KB，程序完全驻留在系统托盘。
+
+### 发布版本
+
+推送版本标签即可触发 GitHub Actions 自动构建并创建 Release：
+
+```bash
+git tag v1.5.1
+git push origin v1.5.1
+```
 
 ## 配置
 
@@ -338,9 +358,11 @@ This project is a derivative work of [g-web](https://github.com/yume-chan/g-web)
 > [!WARNING]
 > 映射表必须**恰好 100 个**值、严格降序（后一个值 < 前一个）、首值 ≥4100、末值 ≤3320。否则会被忽略，回退使用默认表。
 
-### 校准脚本（未发布）
+### 校准脚本
 
-仓库里的 `scripts/` 目录包含用于从原始 CSV 测试数据生成和验证默认电压表的 Python 工具。这些只是**测试阶段用的工具**，不属于主程序的一部分，也未加入版本管理。如果你想用于自己的校准，在源码仓库中可以找到。
+`tests/scripts/` 目录包含用于从原始 CSV 测试数据生成和验证默认电压表的 Python 工具。还有一个耳机续航测试工具（链接待补充），用于记录你自己的放电曲线。
+
+使用方法见各脚本头部注释——或者直接问 AI。
 
 ## 排障
 

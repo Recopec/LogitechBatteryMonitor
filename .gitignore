@@ -8,6 +8,3 @@ config.json
 # Build artifacts
 *.exe
 diag/*.exe
-
-# Calibration scripts (standalone test tools, not part of the main program)
-scripts/
