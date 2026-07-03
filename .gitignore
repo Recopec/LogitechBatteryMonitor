@@ -1,9 +1,13 @@
 # Sensitive / generated data
 battery_debug.log
 battery_history.csv
+config.json
 *.txt
 *.log
-*.csv
 
-# Build artifacts from diagnostic probes (source .cs kept, compiled .exe ignored)
+# Build artifacts
+*.exe
 diag/*.exe
+
+# Calibration scripts (standalone test tools, not part of the main program)
+scripts/

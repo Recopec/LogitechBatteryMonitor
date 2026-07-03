@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'LogitechBatteryMonitor.cs'
+      - '.github/workflows/build.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'LogitechBatteryMonitor.cs'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with csc
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            # Fallback to 32-bit if 64-bit csc not found
+            $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          Write-Host "Using compiler: $csc"
+          & $csc /nologo /target:winexe /out:LogitechBatteryMonitor.exe `
+            /r:System.Windows.Forms.dll `
+            /r:System.Drawing.dll `
+            /r:System.Web.Extensions.dll `
+            LogitechBatteryMonitor.cs
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+
+      - name: Verify artifact
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "LogitechBatteryMonitor.exe")) {
+            throw "LogitechBatteryMonitor.exe was not produced"
+          }
+          $size = (Get-Item "LogitechBatteryMonitor.exe").Length
+          Write-Host "Build succeeded — LogitechBatteryMonitor.exe ($([math]::Round($size/1024)) KB)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogitechBatteryMonitor
+          path: LogitechBatteryMonitor.exe

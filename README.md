@@ -63,15 +63,13 @@ never warns.
 
 ## Build
 
-The project is a single source file compiled with the .NET Framework C# compiler that ships with Windows:
+The project is a single source file compiled with the .NET Framework C# compiler that ships with Windows. Double-click **`build.bat`** or run **`build.ps1`** in PowerShell:
 
 ```powershell
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:LogitechBatteryMonitor.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll LogitechBatteryMonitor.cs
+.\build.ps1
 ```
 
-Run the produced `LogitechBatteryMonitor.exe`. It lives entirely in the system tray.
-
-> Note: `System.Web.Extensions.dll` is required for `config.json` (de)serialization.
+This produces `LogitechBatteryMonitor.exe` — ~45 KB, lives entirely in the system tray.
 
 ## Configuration
 
@@ -105,12 +103,46 @@ Settings live in `config.json` next to the executable. It is created automatical
 | `historyEnabled` | Write `battery_history.csv` (one row per poll). Off by default. |
 | `pollIntervalSec` | Battery poll interval, integer 5–3600 (seconds). |
 | `language` | `en` or `zh`. Defaults to the system locale if absent. |
+| `voltageTable` | 100 voltage thresholds (mV) in descending order. Overrides the default voltage→percentage lookup table. See [Voltage Mapping Table](#voltage-mapping-table). |
 | `devices` | Remembered device locations (port/channel/feature) and per-device aliases. Written automatically. |
 
 The `devices` keys are short interface tags like `pid_c539 mi_02 col02`:
 - `pid_xxxx` — the USB Product ID (the receiver, for wireless devices).
 - `mi_xx` — the USB interface number (the vendor/HID++ interface).
 - `colxx` — the HID top-level collection number (the actual control endpoint).
+
+## Voltage Mapping Table
+
+For voltage-type features (`0x1F20` / `0x1001`), raw voltage readings (mV) need to be mapped to a 0–100% percentage. The mapping table is a sorted array of 100 voltage thresholds: `voltage > table[i]` → `(100-i)%`, so `table[0]` = 100% and `table[99]` = 1%.
+
+The default table is calibrated from a **fresh G933 battery** (test 20260701164449) over a full discharge cycle. It's baked into the executable and **automatically written into `config.json`** on first run, so you can always inspect and tweak it.
+
+> [!TIP]
+> If you notice the reported percentage doesn't match your device's actual runtime (e.g. it hits 0% but the device keeps running, or the low-battery warning comes too early), you can calibrate your own table.
+
+### Self-calibration
+
+1. Enable **Battery History Log** from the tray menu (or set `"historyEnabled": true`).
+2. Fully charge your device, then use it normally until it shuts off.
+3. Open the generated `battery_history.csv` — it contains time-series voltage readings.
+4. Divide the recorded duration into 100 equal time slices and note the voltage at each slice boundary.
+5. Put those 100 voltage values (descending) into `config.json` as `voltageTable`:
+
+```json
+"voltageTable": [
+  4100, 4070, 4059, 4050, 4043, 4034, 4025, 4018, 4008, 4001,
+  ...
+  ...
+  3452, 3444, 3434, 3430, 3423, 3410, 3400, 3387, 3361, 3320
+],
+```
+
+> [!WARNING]
+> The table must have **exactly 100** entries, be strictly descending (each value < the previous), start at ≥4100, and end at ≤3320. Otherwise it is ignored and the default table is used.
+
+### Calibration scripts (not published)
+
+The `scripts/` directory in the repository contains standalone Python tools used to generate and validate the default voltage table from raw CSV test data. These are **test-time utilities only** — they are not part of the main program and are excluded from version control. If you want to use them for your own calibration, you'll find them in the source repository.
 
 ## Debugging
 
@@ -135,11 +167,21 @@ timestamp,name,percent,voltage_mV,status
 
 ## Acknowledgements
 
-This tool stands on the shoulders of the **[g-web](../demo)** project, whose WebHID implementation reverse-engineered and validated the Logitech HID++ battery protocol — the feature codes (`0x1F20` / `0x1004` / `0x1001` / `0x1000`), the voltage→percentage mapping, the device-name (`0x0005`) and device-info (`0x0003`) features, and the receiver child-device model. This native port would not exist without that groundwork. Thank you, g-web.
+This tool stands on the shoulders of the **[g-web](https://github.com/yume-chan/g-web)** project, whose WebHID implementation reverse-engineered and validated the Logitech HID++ battery protocol — the feature codes (`0x1F20` / `0x1004` / `0x1001` / `0x1000`), the voltage→percentage mapping, the device-name (`0x0005`) and device-info (`0x0003`) features, and the receiver child-device model. This native port would not exist without that groundwork. Thank you, g-web.
 
 The **G PRO X 2 LIGHTSPEED** support — Logitech's vendor-specific *Centurion* protocol (battery request/response frame layout, report ID `0x51`) — was derived from the open-source **[HeadsetControl](https://github.com/Sapd/HeadsetControl)** project (GPL-2.0). Thank you, HeadsetControl.
 
 ## Changelog
+
+### v1.5.1 — 2026-07-03
+- **Custom voltage table notification** — a balloon pops once when a custom `voltageTable` from `config.json` is loaded, so you know your override is active.
+- Fixed JSON formatting bug in `voltageTable` output (missing commas between rows).
+- `build.bat` / `build.ps1` added for one-click compilation.
+
+### v1.5.0 — 2026-07-03
+- **Voltage mapping table in `config.json`** — the voltage→percentage lookup table is now included in the default config so you can inspect and adjust it. The table (100 thresholds) is validated on load: must be strictly descending, start ≥4100, end ≤3320. Invalid tables are silently ignored and the built-in default is used.
+- Default voltage table recalibrated from fresh G933 battery discharge data (test 20260701164449).
+- `scripts/` directory added to `.gitignore`.
 
 ### v1.4.0 — 2026-07-01
 - **Full-charge notification** — a balloon pops once when a device finishes charging (transitions from charging to full); it does not repeat while the device sits full.
@@ -162,7 +204,7 @@ The **G PRO X 2 LIGHTSPEED** support — Logitech's vendor-specific *Centurion* 
 
 Licensed under the **GNU General Public License v2.0** (GPL-2.0). See [LICENSE](./LICENSE).
 
-This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed; as required by the GPL's copyleft terms, this port is released under the same license. You are free to use, study, modify, and redistribute it, including commercially, provided derivative works remain under GPL-2.0 and the source is made available.
+This project is a derivative work of [g-web](https://github.com/yume-chan/g-web), which is GPL-2.0 licensed; as required by the GPL's copyleft terms, this port is released under the same license. You are free to use, study, modify, and redistribute it, including commercially, provided derivative works remain under GPL-2.0 and the source is made available.
 
 ---
 
@@ -219,15 +261,13 @@ This project is a derivative work of [g-web](../demo), which is GPL-2.0 licensed
 
 ## 编译
 
-本项目是单个源文件，用 Windows 自带的 .NET Framework C# 编译器编译：
+本项目是单个源文件，用 Windows 自带的 .NET Framework C# 编译器编译。双击 **`build.bat`** 或在 PowerShell 中运行：
 
 ```powershell
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:LogitechBatteryMonitor.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll LogitechBatteryMonitor.cs
+.\build.ps1
 ```
 
-运行生成的 `LogitechBatteryMonitor.exe`，程序完全驻留在系统托盘。
-
-> 注意：`config.json` 的序列化依赖 `System.Web.Extensions.dll`，编译时必须引用。
+生成 `LogitechBatteryMonitor.exe`，约 45 KB，程序完全驻留在系统托盘。
 
 ## 配置
 
@@ -261,12 +301,46 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:Logi
 | `historyEnabled` | 是否写 `battery_history.csv`（每轮采样一行）。默认关闭。 |
 | `pollIntervalSec` | 电量轮询间隔，整数 5–3600（秒）。 |
 | `language` | `zh` 或 `en`。缺省时跟随系统区域。 |
+| `voltageTable` | 100 个电压阈值（mV，降序），覆盖默认的电压→百分比映射表。详见[电压映射表](#电压映射表)。 |
 | `devices` | 记住的设备位置（端口/通道/特征）与各设备别名，自动写入。 |
 
 `devices` 的键是简短的接口标识，如 `pid_c539 mi_02 col02`：
 - `pid_xxxx` —— USB 产品 ID（无线设备指的是接收器）。
 - `mi_xx` —— USB 接口号（厂商私有 / HID++ 接口）。
 - `colxx` —— HID 顶层集合号（真正的控制端点）。
+
+## 电压映射表
+
+对于电压型特征（`0x1F20` / `0x1001`），原始电压读数（mV）需要映射到 0–100% 的电量百分比。映射表是一个 100 个电压阈值的数组：`voltage > table[i]` → `(100-i)%`，即 `table[0]` = 100%，`table[99]` = 1%。
+
+默认映射表基于 **G933 新电池**（测试 20260701164449）的完整放电循环标定。它内置于可执行文件中，并会在**首次运行时自动写入 `config.json`**，方便你随时查看和调整。
+
+> [!TIP]
+> 如果你发现显示的电量与设备的实际续航不匹配（如显示器已经 0% 但设备还能用，或低电警告来得太早），可以自己校准映射表。
+
+### 自行校准
+
+1. 在托盘菜单开启**电量历史记录**（或设 `"historyEnabled": true`）。
+2. 将设备充满电，正常使用到自动关机。
+3. 打开生成的 `battery_history.csv`，里面包含完整的电压时间序列。
+4. 将记录的总时长均匀分成 100 段，记下每段分界点的电压值。
+5. 将 100 个电压值（降序）写入 `config.json` 的 `voltageTable` 字段：
+
+```json
+"voltageTable": [
+  4100, 4070, 4059, 4050, 4043, 4034, 4025, 4018, 4008, 4001,
+  ...
+  ...
+  3452, 3444, 3434, 3430, 3423, 3410, 3400, 3387, 3361, 3320
+],
+```
+
+> [!WARNING]
+> 映射表必须**恰好 100 个**值、严格降序（后一个值 < 前一个）、首值 ≥4100、末值 ≤3320。否则会被忽略，回退使用默认表。
+
+### 校准脚本（未发布）
+
+仓库里的 `scripts/` 目录包含用于从原始 CSV 测试数据生成和验证默认电压表的 Python 工具。这些只是**测试阶段用的工具**，不属于主程序的一部分，也未加入版本管理。如果你想用于自己的校准，在源码仓库中可以找到。
 
 ## 排障
 
@@ -293,11 +367,21 @@ timestamp,name,percent,voltage_mV,status
 
 ## 致谢
 
-本工具站在 **[g-web](../demo)** 项目的肩膀上。正是它的 WebHID 实现逆向并验证了罗技 HID++ 电量协议——特征码（`0x1F20` / `0x1004` / `0x1001` / `0x1000`）、电压→百分比映射表、设备名（`0x0005`）与设备信息（`0x0003`）特征、以及接收器子设备模型。没有那份前期工作，就没有这个原生移植版。感谢 g-web。
+本工具站在 **[g-web](https://github.com/yume-chan/g-web)** 项目的肩膀上。正是它的 WebHID 实现逆向并验证了罗技 HID++ 电量协议——特征码（`0x1F20` / `0x1004` / `0x1001` / `0x1000`）、电压→百分比映射表、设备名（`0x0005`）与设备信息（`0x0003`）特征、以及接收器子设备模型。没有那份前期工作，就没有这个原生移植版。感谢 g-web。
 
 **G PRO X 2 LIGHTSPEED** 的支持——罗技私有的 *Centurion* 协议（电量请求/响应帧格式、报告 ID `0x51`）——复刻自开源项目 **[HeadsetControl](https://github.com/Sapd/HeadsetControl)**（GPL-2.0）。感谢 HeadsetControl。
 
 ## 更新日志
+
+### v1.5.1 — 2026-07-03
+- **自定义电压表通知** —— 加载 `config.json` 中的自定义 `voltageTable` 时弹一次气泡提示，让你知道自定义设置已生效。
+- 修复 `voltageTable` JSON 格式错误（换行时缺少逗号）。
+- 新增 `build.bat` / `build.ps1` 一键编译脚本。
+
+### v1.5.0 — 2026-07-03
+- **电压映射表加入 config.json** —— 电压→电量百分比映射表现在会写入默认配置，方便查看和调整。共 100 个阈值，加载时校验：必须严格降序、首值 ≥4100、末值 ≤3320。无效则静默使用内置默认表。
+- 默认电压表重新基于 G933 新电池放电数据（测试 20260701164449）标定。
+- `scripts/` 目录加入 `.gitignore`。
 
 ### v1.4.0 — 2026-07-01
 - **充满提醒** —— 设备充电完成（从充电中跳变为已充满）时弹一次气泡；满电停留期间不重复弹。
@@ -320,7 +404,7 @@ timestamp,name,percent,voltage_mV,status
 
 本项目以 **GNU General Public License v2.0 (GPL-2.0)** 发布。
 
-之所以选 GPL v2，是因为本工具的 HID++ 电量协议实现衍生自 **[g-web](../demo)** 项目，而后者采用 GPL v2 许可。按 GPL 的 copyleft 要求，衍生作品须沿用相同许可，因此本项目同样为 GPL v2。
+之所以选 GPL v2，是因为本工具的 HID++ 电量协议实现衍生自 **[g-web](https://github.com/yume-chan/g-web)** 项目，而后者采用 GPL v2 许可。按 GPL 的 copyleft 要求，衍生作品须沿用相同许可，因此本项目同样为 GPL v2。
 
 这意味着你可以自由使用、修改、分发本程序（包括商业用途），但分发衍生版本时必须同样以 GPL v2 开源并保留版权声明。完整条款见同目录的 `LICENSE` 文件，或 <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>。
 

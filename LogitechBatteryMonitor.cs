@@ -15,7 +15,7 @@ using System.Reflection;
 [assembly: AssemblyDescription("Lightweight system-tray battery monitor for wireless Logitech devices")]
 [assembly: AssemblyCompany("LogitechBatteryMonitor contributors")]
 [assembly: AssemblyCopyright("Copyright (C) 2026, GPL-2.0")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
 
 namespace LogitechBatteryMonitor
 {
@@ -322,6 +322,8 @@ namespace LogitechBatteryMonitor
             { "bal_low_body",        new[] { "电量已跌至 {0}%！\n请及时接入充电器，以防关机。", "Battery dropped to {0}%!\nPlease charge soon to avoid shutdown." } },
             { "bal_full_title",      new[] { "{0} 已充满", "{0} Fully Charged" } },
             { "bal_full_body",       new[] { "{0} 已充满电，可以拔下充电线了。", "{0} is fully charged. You can unplug it now." } },
+            { "bal_custom_table_title", new[] { "电压映射表已自定义", "Custom Voltage Table Loaded" } },
+            { "bal_custom_table_body",  new[] { "已加载您自定义的电压映射表。\n如需恢复默认，删除 config.json 中的 voltageTable 字段即可。", "Your custom voltage mapping table is active.\nRemove the voltageTable field from config.json to restore defaults." } },
             { "status_charging",     new[] { "充电中 (⚡)", "Charging (⚡)" } },
             { "status_discharging",  new[] { "放电中 (🔋)", "Discharging (🔋)" } },
             { "status_full",         new[] { "已充满 (🔌)", "Fully Charged (🔌)" } },
@@ -1115,6 +1117,13 @@ namespace LogitechBatteryMonitor
                 return;
             }
 
+            // 0. 自定义电压表通知（每会话仅一次）
+            if (usingCustomVoltageTable && !customTableNotified)
+            {
+                customTableNotified = true;
+                trayIcon.ShowBalloonTip(4000, L("bal_custom_table_title"), L("bal_custom_table_body"), ToolTipIcon.Info);
+            }
+
             // 1. 拼接托盘浮窗 Text：每台设备独占一行 (\r\n 换行)。
             //    注意：NotifyIcon.Text 在传统外壳下硬上限为 63 字符，超出会被截断。
             List<string> devInfos = new List<string>();
@@ -1571,10 +1580,31 @@ namespace LogitechBatteryMonitor
             public int pollIntervalSec { get; set; }
             public bool historyEnabled { get; set; } // 是否记录电量历史到 battery_history.csv
             public string language { get; set; } // "zh" / "en"；缺省时跟随系统区域
+            public int[] voltageTable { get; set; } // 100 个电压阈值（降序），覆盖默认映射表
             // 已记住的设备：短标签 (如 "pid_c539 mi_02 col02") -> 通道/特征/型号名/别名。
             // 首次探测成功后写入，重启后直接按此读电量，不再探测。
             public Dictionary<string, ProbeInfo> devices { get; set; }
         }
+
+        // 当前使用的电压映射表 (100 个电压阈值，严格降序)。
+        // 默认使用基于 G933 新电池 (测试 20260701164449) 三次放电曲线标定的值。
+        // config.json 的 voltageTable 字段可覆盖，用于适配电池老化或不同型号。
+        private int[] voltageTable = new int[] {
+            4100, 4070, 4059, 4050, 4043, 4034, 4025, 4018, 4008, 4001,
+            3996, 3991, 3984, 3981, 3975, 3974, 3973, 3971, 3969, 3968,
+            3965, 3964, 3958, 3956, 3954, 3949, 3944, 3940, 3933, 3926,
+            3919, 3910, 3900, 3894, 3886, 3876, 3870, 3861, 3853, 3845,
+            3839, 3832, 3827, 3820, 3817, 3809, 3806, 3802, 3797, 3791,
+            3789, 3785, 3780, 3776, 3771, 3764, 3759, 3755, 3746, 3744,
+            3738, 3731, 3722, 3714, 3705, 3696, 3686, 3677, 3665, 3654,
+            3644, 3632, 3621, 3612, 3601, 3593, 3581, 3573, 3563, 3557,
+            3546, 3538, 3530, 3522, 3513, 3499, 3491, 3480, 3472, 3460,
+            3452, 3444, 3434, 3430, 3423, 3410, 3400, 3387, 3361, 3320
+        };
+
+        // 是否启用了用户自定义的电压映射表（从 config.json 加载），首次连接时弹通知提示
+        private bool usingCustomVoltageTable = false;
+        private bool customTableNotified = false;
 
         // 启动时一次性加载别名表与界面设置
         private void LoadConfig()
@@ -1627,6 +1657,27 @@ namespace LogitechBatteryMonitor
                     }
                     LogDebug("从配置加载了 " + probeCache.Count + " 个已记住的设备位置.");
                 }
+
+                // 电压映射表：从 config 读取并严格校验。
+                // 必须恰好 100 个、严格降序、首值 >=4100、末值 <=3320，否则静默忽略
+                if (cfg.voltageTable != null && cfg.voltageTable.Length == 100)
+                {
+                    bool valid = true;
+                    for (int i = 1; i < 100; i++)
+                    {
+                        if (cfg.voltageTable[i] >= cfg.voltageTable[i - 1]) { valid = false; break; }
+                    }
+                    if (valid && cfg.voltageTable[0] >= 4100 && cfg.voltageTable[99] <= 3320)
+                    {
+                        voltageTable = cfg.voltageTable;
+                        usingCustomVoltageTable = true;
+                        LogDebug("从 config.json 加载自定义电压映射表完成 (" + voltageTable[0] + ".." + voltageTable[99] + ").");
+                    }
+                    else
+                    {
+                        LogDebug("config.json 中的 voltageTable 校验失败 (需 100 个严格降序值)，使用默认映射表.");
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -1649,6 +1700,14 @@ namespace LogitechBatteryMonitor
                 sb.Append("  \"historyEnabled\": ").Append(historyEnabled ? "true" : "false").Append(",\r\n");
                 sb.Append("  \"pollIntervalSec\": ").Append(pollIntervalSec).Append(",\r\n");
                 sb.Append("  \"language\": \"").Append(JsonEscape(language)).Append("\",\r\n");
+                sb.Append("  \"voltageTable\": [");
+                for (int vi = 0; vi < voltageTable.Length; vi++)
+                {
+                    if (vi > 0) sb.Append(vi % 10 == 0 ? ",\r\n    " : ", ");
+                    else sb.Append("\r\n    ");
+                    sb.Append(voltageTable[vi]);
+                }
+                sb.Append("\r\n  ],\r\n");
                 sb.Append("  \"devices\": {");
 
                 int n = 0;
@@ -2213,34 +2272,17 @@ namespace LogitechBatteryMonitor
         // ==========================================
         // 映射表说明：
         //   index i 对应 SOC = 100 - i，数组按电压降序排列。voltage > voltages[i] 即判为 (100-i)%。
+        //   共有 100 个值 (100%~1%)，低于末值则判为 0%。
         //
-        //   上半段（index 0..14，100%→86%，>=4037mV）沿用 g-web 原表，未改动：
-        //   该区间本机未实测，且 PRO X 2 等设备依赖其上半段（~4133mV→96%），保持兼容。
-        //
-        //   下半段（index 15..99，85%→1%）依据 G933 一次完整放电实测曲线（4037mV/86% → 3306mV
-        //   强制关机）重新标定：百分比随【使用时长】线性下降（电池按容量耗尽，而非电压线性），
-        //   0% 锚定到 3.3V (3300mV) 实测关机点。修正了旧表“3537mV 即判 1%、之后约 2.7 小时
-        //   续航全被算作 0%”的问题。标定脚本见 build_voltage_table.py。
-        static int MapVoltageToSoc(int voltage)
+        //   默认映射表基于 G933 新电池 (测试 20260701164449) 的完整放电曲线标定。
+        //   也可通过 config.json 的 voltageTable 字段覆盖，用于适配电池老化或不同型号设备。
+        private int MapVoltageToSoc(int voltage)
         {
-            int[] voltages = new int[] {
-                4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075,
-                4067, 4059, 4051, 4043, 4037, 4026, 4018, 4009, 3999, 3992,
-                3983, 3975, 3966, 3957, 3950, 3940, 3934, 3924, 3915, 3904,
-                3894, 3884, 3876, 3868, 3861, 3853, 3846, 3841, 3834, 3830,
-                3823, 3820, 3815, 3810, 3806, 3801, 3794, 3792, 3787, 3783,
-                3779, 3775, 3771, 3766, 3764, 3762, 3757, 3755, 3752, 3741,
-                3740, 3738, 3735, 3728, 3726, 3722, 3717, 3712, 3708, 3703,
-                3696, 3692, 3691, 3685, 3683, 3679, 3673, 3672, 3669, 3665,
-                3661, 3657, 3654, 3649, 3644, 3638, 3633, 3628, 3624, 3623,
-                3620, 3616, 3614, 3607, 3591, 3566, 3535, 3495, 3447, 3388
-            };
-
-            for (int i = 0; i < voltages.Length; i++)
+            for (int i = 0; i < voltageTable.Length; i++)
             {
-                if (voltage > voltages[i])
+                if (voltage > voltageTable[i])
                 {
-                    return voltages.Length - i;
+                    return voltageTable.Length - i;
                 }
             }
             return 0;
