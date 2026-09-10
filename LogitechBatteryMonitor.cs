@@ -109,7 +109,7 @@ namespace LogitechBatteryMonitor
         // 取值权衡：设备活跃时响应是毫秒级，但无线鼠标休眠后首次唤醒回包可能要数百毫秒，
         // 超时过短 (如 250) 会误杀刚唤醒的设备导致找不到；空槽位则会等满此超时才放弃。
         // 800ms 是经验证能可靠覆盖唤醒延迟的值，可靠性优先于扫描速度。
-        const int PROBE_TIMEOUT_MS = 800;
+        const int PROBE_TIMEOUT_MS = 1200;
 
         [StructLayout(LayoutKind.Sequential)]
         struct SP_DEVICE_INTERFACE_DATA
@@ -154,7 +154,7 @@ namespace LogitechBatteryMonitor
             public int FeatureIndex;  // 电池特征在该设备特征表中的索引
             public string FullName;   // 设备完整型号名 (HID++ 0x0005 原始返回)
             public string DeviceName; // 实际显示名 = 用户别名 ?? 完整名
-            public string Tag;        // 接口短标签 (probeCache 的键)，用于回写别名到设备条目
+            public string Tag;        // 设备缓存键；单设备=接口短标签，多设备接收器=接口短标签 + 通道后缀
             public int Soc;           // 电量百分比 (0-100)
             public int Voltage;       // 电压 (mV)，仅 0x1F20 / 0x1001 电压型特征有效，其余为 0
             public ChargeState Charge; // 充电状态四态 (放电/充电中/已充满/充电故障)
@@ -200,6 +200,11 @@ namespace LogitechBatteryMonitor
         private const int FEATURE_CENTURION = 0xCE17;
         private const int CENTURION_FRAME = 64;       // Centurion 帧固定 64 字节
         private const byte CENTURION_REPORT_ID = 0x51; // 端点声明的输出/输入报告 ID
+        private const int HIDPP_SHORT_REPORT_LEN = 7;
+        private const int HIDPP_LONG_REPORT_LEN = 20;
+        private const byte HIDPP_SHORT_REPORT_ID = 0x10;
+        private const byte HIDPP_LONG_REPORT_ID = 0x11;
+        private const byte HIDPP_SOFTWARE_ID = 0x0B;
 
         // 断连去抖：原始读数判为断连需连续确认这么多轮才真正置 Disconnected，
         // 滤掉无线设备 (如 G903) 唤醒瞬间单帧电压脏读 (≈0) 造成的“假断连→误报 0% 低电量”。
@@ -261,6 +266,29 @@ namespace LogitechBatteryMonitor
             }
         }
 
+        private bool SupportsHidppShortReport()
+        {
+            return curOutReportLen >= HIDPP_SHORT_REPORT_LEN && curInReportLen >= HIDPP_SHORT_REPORT_LEN;
+        }
+
+        private bool SupportsHidppLongReport()
+        {
+            return curOutReportLen >= HIDPP_LONG_REPORT_LEN && curInReportLen >= HIDPP_LONG_REPORT_LEN;
+        }
+
+        private string DescribeHidppReportSupport()
+        {
+            if (SupportsHidppLongReport())
+            {
+                return "支持 HID++ long report 0x11 / 20 bytes";
+            }
+            if (SupportsHidppShortReport())
+            {
+                return "仅支持 HID++ short report 0x10 / 7 bytes";
+            }
+            return "不支持 HID++ short 0x10 / 7 bytes 或 long 0x11 / 20 bytes";
+        }
+
         // 探测结果缓存：设备路径 -> 已探明的通道/特征/型号名。
         // 探测 (通道测活 + 特征发现 + 读型号名) 很昂贵 (鼠标唤醒可达数百 ms、空槽位要等满超时)，
         // 而这些信息一旦确定就不会变。**持久化到 config.json 的 devices 段**：首轮探明后写盘，
@@ -276,6 +304,9 @@ namespace LogitechBatteryMonitor
             public int DeviceIndex { get; set; }
         }
         private Dictionary<string, ProbeInfo> probeCache = new Dictionary<string, ProbeInfo>(StringComparer.OrdinalIgnoreCase);
+        private const string ProbeCacheChildSuffix = " dev_";
+        private const string ProbeTagNodeSuffix = " node_";
+        private Dictionary<string, HashSet<int>> receiverChildSlotHints = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
 
         // 结构性永久跳过集。这些接口因描述符决定 (打不开/非控制端点/不收长报告)
         // 永远不可能是有效设备，首轮判定后记入，以后枚举直接跳过，连 CreateFile 都不做。
@@ -439,7 +470,11 @@ namespace LogitechBatteryMonitor
             foreach (var scan in scannedDevices)
             {
                 // 寻找之前是否已经存在此设备
-                LogiDevice existing = activeDevices.Find(d => d.DevicePath.Equals(scan.DevicePath, StringComparison.OrdinalIgnoreCase));
+                LogiDevice existing = activeDevices.Find(d => !string.IsNullOrEmpty(d.Tag) && d.Tag.Equals(scan.Tag, StringComparison.OrdinalIgnoreCase));
+                if (existing == null)
+                {
+                    existing = activeDevices.Find(d => d.DevicePath.Equals(scan.DevicePath, StringComparison.OrdinalIgnoreCase) && d.DeviceIndex == scan.DeviceIndex);
+                }
                 if (existing != null)
                 {
                     scan.InitialNotified = existing.InitialNotified;
@@ -561,24 +596,21 @@ namespace LogitechBatteryMonitor
                     if (dev.Offline) continue; // 断连/本帧脏读的失效 0%/电压不写入历史，避免污染标定曲线
                     sb.Append(now).Append(',')
                       .Append(CsvField(dev.DeviceName)).Append(',')
-                      .Append(dev.Soc).Append(',')
-                      .Append(dev.Voltage).Append(',')
-                      .Append(ChargeCsvToken(dev.Charge))
-                      .Append("\r\n");
-                }
-                if (isNew)
-                {
-                    // 带 BOM 写入，确保 Excel 按 UTF-8 解析中文显示名/型号名
-                    System.IO.File.WriteAllText(path, sb.ToString(), new System.Text.UTF8Encoding(true));
-                }
-                else
-                {
-                    System.IO.File.AppendAllText(path, sb.ToString(), new System.Text.UTF8Encoding(false));
-                }
-            }
-            catch (Exception ex)
-            {
-                LogDebug("写入电量历史失败: " + ex.Message);
+                                            .Append(dev.Soc).Append(',');
+                                        if (dev.Voltage > 0) sb.Append(dev.Voltage);
+                                        sb.Append(',')
+                                            .Append(dev.IsCharging ? "Charging" : "Discharging")
+                                            .Append("\r\n");
+                                }
+
+                                using (var sw = new System.IO.StreamWriter(path, true, new System.Text.UTF8Encoding(true)))
+                                {
+                                        sw.Write(sb.ToString());
+                                }
+                        }
+                        catch (Exception ex)
+                        {
+                                LogDebug("写入电量历史失败: " + ex.Message);
             }
         }
 
@@ -636,10 +668,20 @@ namespace LogitechBatteryMonitor
 
                 // 1004 协议读电量用 Function 0x01，其余特征用 Function 0x00 (SendHidpp 内部会 <<4)
                 int func = dev.FeatureId == 0x1004 ? 0x01 : 0x00;
-                byte[] response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500);
-                if (response == null)
+                byte[] response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500, true);
+                if (response == null || IsHidppErrorResponse(response))
                 {
-                    return false;
+                    if (!TryRefreshBatteryFeatureMapping(handle, dev))
+                    {
+                        return false;
+                    }
+
+                    func = dev.FeatureId == 0x1004 ? 0x01 : 0x00;
+                    response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500, true);
+                    if (response == null || IsHidppErrorResponse(response))
+                    {
+                        return false;
+                    }
                 }
 
                 if (dev.FeatureId == 0x1F20)
@@ -706,11 +748,49 @@ namespace LogitechBatteryMonitor
             }
         }
 
+        private bool TryRefreshBatteryFeatureMapping(IntPtr handle, LogiDevice dev)
+        {
+            if (dev == null) return false;
+
+            int[] batteryFeatures = new int[] { 0x1F20, 0x1004, 0x1001, 0x1000 };
+            foreach (int fid in batteryFeatures)
+            {
+                int idx = QueryFeatureIndex(handle, dev.DeviceIndex, fid);
+                if (idx <= 0)
+                {
+                    continue;
+                }
+
+                if (fid == dev.FeatureId && idx == dev.FeatureIndex)
+                {
+                    return false;
+                }
+
+                LogDebug("  -> [" + dev.DeviceName + "] 缓存特征失效，刷新为 0x" + fid.ToString("X") + " (索引 0x" + idx.ToString("X") + ")");
+                dev.FeatureId = fid;
+                dev.FeatureIndex = idx;
+
+                ProbeInfo cached;
+                if (!string.IsNullOrEmpty(dev.Tag) && probeCache.TryGetValue(dev.Tag, out cached) && cached != null)
+                {
+                    cached.FeatureId = FeatureIdToHex(fid);
+                    cached.FeatureIndex = idx;
+                    SaveConfig();
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
         private List<LogiDevice> FindAllLogitechHidppDevices()
         {
             List<LogiDevice> list = new List<LogiDevice>();
             // 本轮枚举到的所有罗技接口短标签，用于结束后淘汰已拔出接口的 skipPaths 条目
             var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDeviceKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             Guid hidGuid;
             HidD_GetHidGuid(out hidGuid);
@@ -750,7 +830,7 @@ namespace LogitechBatteryMonitor
                             // 只处理罗技设备 (VID 0x046d)
                             if (path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
-                                if (list.Exists(d => d.DevicePath.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                                if (!seenPaths.Add(path))
                                 {
                                     continue; // 重复路径，静默忽略
                                 }
@@ -766,39 +846,65 @@ namespace LogitechBatteryMonitor
                                     continue;
                                 }
 
-                                // 已成功探明的设备：直接复用记住的通道/特征，跳过昂贵的探测
-                                ProbeInfo cached;
-                                if (probeCache.TryGetValue(tag, out cached))
+                                // 已成功探明的设备：先复用记住的通道/特征。
+                                // 若这是接收器子设备端点 (同一接口下可能挂多个 child)，复用后仍继续探测缺失的通道。
+                                var cachedEntries = GetProbeCacheEntriesForTag(tag);
+                                bool mayHaveMoreChildren = false;
+                                if (cachedEntries.Count > 0)
                                 {
-                                    list.Add(new LogiDevice()
+                                    foreach (var cachedEntry in cachedEntries)
                                     {
-                                        DevicePath = path,
-                                        Tag = tag,
-                                        FeatureId = ParseFeatureId(cached.FeatureId),
-                                        FeatureIndex = cached.FeatureIndex,
-                                        DeviceIndex = cached.DeviceIndex,
-                                        FullName = cached.FullName,
-                                        DeviceName = DisplayNameOf(cached)
-                                    });
-                                    continue;
+                                        ProbeInfo cached = cachedEntry.Value;
+                                        if (cached == null) continue;
+                                        if (seenDeviceKeys.Add(cachedEntry.Key))
+                                        {
+                                            list.Add(new LogiDevice()
+                                            {
+                                                DevicePath = path,
+                                                Tag = cachedEntry.Key,
+                                                FeatureId = ParseFeatureId(cached.FeatureId),
+                                                FeatureIndex = cached.FeatureIndex,
+                                                DeviceIndex = cached.DeviceIndex,
+                                                FullName = cached.FullName,
+                                                DeviceName = DisplayNameOf(cached)
+                                            });
+                                        }
+                                        if (cached.DeviceIndex != 0xFF) mayHaveMoreChildren = true;
+                                    }
+                                    if (!mayHaveMoreChildren)
+                                    {
+                                        continue;
+                                    }
                                 }
 
                                 probeTag = tag;
                                 LogDebug("接口 [" + probeTag + "]");
-
-                                int featureId = 0;
-                                int featureIndex = 0;
-                                int deviceIndex = 0xFF;
-                                string deviceName = null;
-                                int probeResult = ProbeAndGetDeviceInfo(path, out featureId, out featureIndex, out deviceIndex, out deviceName);
-
-                                if (probeResult == PROBE_SKIP)
+                                var knownDeviceIndices = new HashSet<int>();
+                                foreach (var cachedEntry in cachedEntries)
                                 {
-                                    // 结构性不可用，记入永久跳过集，以后不再探测此接口
-                                    skipPaths.Add(tag);
+                                    if (cachedEntry.Value != null) knownDeviceIndices.Add(cachedEntry.Value.DeviceIndex);
                                 }
-                                else if (probeResult == PROBE_SUCCESS)
+
+                                bool cacheChanged = false;
+                                while (true)
                                 {
+                                    int featureId = 0;
+                                    int featureIndex = 0;
+                                    int deviceIndex = 0xFF;
+                                    string deviceName = null;
+                                    int probeResult = ProbeAndGetDeviceInfo(path, knownDeviceIndices, out featureId, out featureIndex, out deviceIndex, out deviceName);
+
+                                    if (probeResult == PROBE_SKIP)
+                                    {
+                                        // 结构性不可用，记入永久跳过集，以后不再探测此接口
+                                        if (cachedEntries.Count == 0) skipPaths.Add(tag);
+                                        break;
+                                    }
+                                    if (probeResult != PROBE_SUCCESS)
+                                    {
+                                        break;
+                                    }
+
                                     ProbeInfo info = new ProbeInfo()
                                     {
                                         FeatureId = FeatureIdToHex(featureId),
@@ -806,20 +912,36 @@ namespace LogitechBatteryMonitor
                                         DeviceIndex = deviceIndex,
                                         FullName = deviceName
                                     };
-                                    probeCache[tag] = info;
+                                    string cacheKey = MakeProbeCacheKey(tag, deviceIndex, cachedEntries.Count == 0 && deviceIndex == 0xFF);
+                                    probeCache[cacheKey] = info;
+                                    cacheChanged = true;
+                                    knownDeviceIndices.Add(deviceIndex);
+
+                                    if (seenDeviceKeys.Add(cacheKey))
+                                    {
+                                        list.Add(new LogiDevice()
+                                        {
+                                            DevicePath = path,
+                                            Tag = cacheKey,
+                                            FeatureId = featureId,
+                                            FeatureIndex = featureIndex,
+                                            DeviceIndex = deviceIndex,
+                                            FullName = deviceName,
+                                            DeviceName = DisplayNameOf(info)
+                                        });
+                                    }
+                                    LogDebug("  √ 录入并记住位置 [" + DisplayNameOf(info) + "] 通道=" + deviceIndex + " 特征=0x" + featureId.ToString("X") + " (索引 0x" + featureIndex.ToString("X") + ")");
+
+                                    if (deviceIndex == 0xFF)
+                                    {
+                                        break; // 直连/单设备端点至多 1 个设备
+                                    }
+                                }
+
+                                if (cacheChanged)
+                                {
                                     // 首次探明即持久化到 config.json，重启后直接按此读电量
                                     SaveConfig();
-                                    list.Add(new LogiDevice()
-                                    {
-                                        DevicePath = path,
-                                        Tag = tag,
-                                        FeatureId = featureId,
-                                        FeatureIndex = featureIndex,
-                                        DeviceIndex = deviceIndex,
-                                        FullName = deviceName,
-                                        DeviceName = DisplayNameOf(info)
-                                    });
-                                    LogDebug("  √ 录入并记住位置 [" + DisplayNameOf(info) + "] 通道=" + deviceIndex + " 特征=0x" + featureId.ToString("X") + " (索引 0x" + featureIndex.ToString("X") + ")");
                                 }
                                 // PROBE_NO_BATTERY：控制端点连通但无电池 (如鼠标休眠假连通)，不缓存、不跳过，下轮重探
                             }
@@ -846,13 +968,13 @@ namespace LogitechBatteryMonitor
             return list;
         }
 
-        private int ProbeAndGetDeviceInfo(string path, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
+        private int ProbeAndGetDeviceInfo(string path, HashSet<int> knownDeviceIndices, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
         {
             featureId = 0;
             featureIndex = 0;
             deviceIndex = 0xFF;
             deviceName = "罗技设备";
-            bool writeFailedStructural = false; // 写失败 (端点不收长报告) 标记，作用域需覆盖到方法末尾的 return
+            bool writeFailedStructural = false; // 当前请求所需报告格式不可用 标记，作用域需覆盖到方法末尾的 return
             int probeUsagePage = 0;             // 本端点的 HID usage page，供 Centurion 端点 (0xFFA0) 判定
 
             // 尝试以共享读写打开设备
@@ -881,7 +1003,7 @@ namespace LogitechBatteryMonitor
                         curInReportLen = caps.inputReportByteLength > 0 ? caps.inputReportByteLength : 20;
                         LogDebug("  UsagePage=0x" + caps.usagePage.ToString("X") + " Usage=0x" + caps.usage.ToString("X")
                             + " outLen=" + curOutReportLen + " inLen=" + curInReportLen
-                            + (isControlEndpoint ? " (HID++ 控制端点)" : " → 跳过：非控制端点"));
+                            + (isControlEndpoint ? " (HID++ 控制端点, " + DescribeHidppReportSupport() + ")" : " → 跳过：非控制端点"));
                         if (!isControlEndpoint)
                         {
                             HidD_FreePreparsedData(preparsedData);
@@ -928,9 +1050,9 @@ namespace LogitechBatteryMonitor
                     LogDebug("  Centurion 端点电量读取未成功，回退尝试 HID++");
                 }
 
-                // 2. 遍历可能的设备通道：0xFF (直连/单接收器) -> 1..6 (优联/Bolt 多设备接收器子通道)
-                int[] candidateChannels = new int[] { 0xFF, 1, 2, 3, 4, 5, 6 };
-                for (int ci = 0; ci < candidateChannels.Length; ci++)
+                // 2. 遍历可能的设备通道：优先按 receiver 短端点发现到的子通道顺序探测，再补齐 0..6 兜底。
+                List<int> candidateChannels = BuildCandidateChannels(path);
+                for (int ci = 0; ci < candidateChannels.Count; ci++)
                 {
                     int channel = candidateChannels[ci];
                     int rtt;
@@ -938,9 +1060,9 @@ namespace LogitechBatteryMonitor
 
                     if (probe == PROBE_WRITE_FAILED)
                     {
-                        // WriteFile 失败：此端点根本不收长报告，换通道也必然一样。
+                        // 当前请求所需报告格式在此端点上不可用，换通道也必然一样。
                         // 这是端点描述符决定的结构性属性，永不改变 → 标记为可永久跳过
-                        LogDebug("  通道 " + channel + " 写入失败 → 此端点不支持 HID++ 长报告，跳过该接口");
+                        LogDebug("  通道 " + channel + " 写入失败 → 当前端点不支持本次 HID++ 请求所需的报告格式，跳过该接口");
                         writeFailedStructural = true;
                         break;
                     }
@@ -952,6 +1074,11 @@ namespace LogitechBatteryMonitor
 
                     LogDebug("  通道 " + channel + " 连通 (" + rtt + "ms) → 探测电池特征码");
                     deviceIndex = channel;
+
+                    if (knownDeviceIndices != null && knownDeviceIndices.Contains(channel))
+                    {
+                        continue;
+                    }
 
                     // 3. 在已确认连通的通道上，按优先级探测已知电池特征码：
                     //    0x1F20 (耳机电压) -> 0x1004 (UnifiedBattery 百分比) -> 0x1001 (鼠标电压) -> 0x1000 (旧版百分比)
@@ -971,6 +1098,15 @@ namespace LogitechBatteryMonitor
                     if (featureId == 0)
                     {
                         LogDebug("    所有电池特征码均不支持");
+                        if (channel == 0xFF)
+                        {
+                            if (curOutReportLen == HIDPP_SHORT_REPORT_LEN && curInReportLen == HIDPP_SHORT_REPORT_LEN)
+                            {
+                                DiscoverReceiverChildSlots(handle, path);
+                            }
+                            LogDebug("    通道 255 仅证明接收器根通道连通；继续探测子通道 0..6");
+                            continue;
+                        }
                     }
                     break; // 通道已连通，无需再试其它通道
                 }
@@ -1014,36 +1150,36 @@ namespace LogitechBatteryMonitor
         }
 
         // CheckProtocolVersion 的三态返回
-        const int PROBE_WRITE_FAILED = -1; // WriteFile 失败：端点不收长报告
+        const int PROBE_WRITE_FAILED = -1; // 当前请求所需报告格式不可用
         const int PROBE_NO_RESPONSE = 0;   // 写出成功但无应答：空槽位/休眠
         const int PROBE_CONNECTED = 1;     // 通道连通
 
         // ProbeAndGetDeviceInfo 的三态返回，决定缓存策略
-        const int PROBE_SKIP = -1;       // 结构性不可用 (打不开/非控制端点/不收长报告)：硬件描述符决定，永不变，可永久缓存路径直接跳过
+        const int PROBE_SKIP = -1;       // 结构性不可用 (打不开/非控制端点/所需报告格式不可用)：硬件描述符决定，永不变，可永久缓存路径直接跳过
         const int PROBE_NO_BATTERY = 0;  // 控制端点能通但没读到电池 (可能是设备休眠的假连通)：不缓存，每轮重探，保住唤醒发现
         const int PROBE_SUCCESS = 1;     // 成功读到电池特征：进 probeCache
 
         private int CheckProtocolVersion(IntPtr handle, int deviceIndex, out int rttMs)
         {
             // Root.GetProtocolVersion：特征索引 0x00，功能号 0x01。测活超时，空槽位到时放弃
-            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x01, PROBE_TIMEOUT_MS, out rttMs);
+            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x01, PROBE_TIMEOUT_MS, true, out rttMs);
             if (response == null)
             {
                 // 区分“写失败”与“写成功但读超时”：rttMs<0 约定为写失败
                 return rttMs < 0 ? PROBE_WRITE_FAILED : PROBE_NO_RESPONSE;
             }
-            // 正常应答，或任意错误包 (0xFF) —— 只要有响应就说明通道连通
-            bool ok = (response[2] == 0x00 && response[3] == 0x10) || response[2] == 0xFF || response[1] == 0xFF;
+                // 子设备请求会在 func 高 4 位之外带 software-id 低 4 位，因此这里只看 func 高位即可。
+                bool ok = (response[2] == 0x00 && (response[3] & 0xF0) == 0x10) || IsHidppErrorResponse(response);
             return ok ? PROBE_CONNECTED : PROBE_NO_RESPONSE;
         }
 
         private int QueryFeatureIndex(IntPtr handle, int deviceIndex, int featureId)
         {
             // Root(索引 0) func0 GetFeature，载荷为待查特征 ID 的高/低字节
-            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x00, 800,
+            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x00, PROBE_TIMEOUT_MS, true,
                 (byte)((featureId >> 8) & 0xFF), (byte)(featureId & 0xFF));
             if (response == null) return 0; // 超时或无响应
-            if (response[2] != 0x00 || response[3] != 0x00) return -1;
+                if (response[2] != 0x00 || (response[3] & 0xF0) != 0x00) return -1;
             int index = response[4];
             return index > 0 ? index : -1; // >0 表示支持，否则设备响应了但不支持该特征
         }
@@ -1064,11 +1200,16 @@ namespace LogitechBatteryMonitor
                 }
 
                 // 2. func 0x00 (getDeviceNameCount) 读取名字总长度
-                byte[] respLen = SendHidpp(handle, deviceIndex, nameFeatureIndex, 0x00, 800);
+                byte[] respLen = SendHidpp(handle, deviceIndex, nameFeatureIndex, 0x00, 800, true);
                 if (respLen == null) return null;
 
                 int nameLength = respLen[4]; // 缓冲首字节是 Report ID，数据区从 [4] 开始
                 if (nameLength <= 0 || nameLength > 200) return null;
+                if (!SupportsHidppLongReport())
+                {
+                    LogDebug("        -> [HID++ 0x0005] 设备名分片读取需要 long report 0x11 / 20 bytes，当前端点仅支持 short report 0x10 / 7 bytes");
+                    return null;
+                }
 
                 // 3. 循环 func 0x01 (getDeviceName)，每次传入偏移量，回 16 字节
                 byte[] nameBytes = new byte[nameLength];
@@ -1127,25 +1268,11 @@ namespace LogitechBatteryMonitor
             // 1. 拼接托盘浮窗 Text：每台设备独占一行 (\r\n 换行)。
             //    注意：NotifyIcon.Text 在传统外壳下硬上限为 63 字符，超出会被截断。
             List<string> devInfos = new List<string>();
+            int separatorBudget = activeDevices.Count > 1 ? (activeDevices.Count - 1) * 2 : 0;
+            int perLineBudget = activeDevices.Count > 0 ? Math.Max(12, (63 - separatorBudget) / activeDevices.Count) : 63;
             foreach (var dev in activeDevices)
             {
-                string line;
-                if (dev.Offline)
-                {
-                    // 设备已关机/离线 (含本帧脏读)：隐藏失效电压与百分比，仅显示断连文案
-                    line = dev.DeviceName + ":" + L("status_disconnected") + "[🔌]";
-                }
-                else
-                {
-                    string icon = ChargeEmoji(dev.Charge);
-                    line = dev.DeviceName + ":" + dev.Soc + "%";
-                    if (showVoltage && dev.Voltage > 0)
-                    {
-                        line += "(" + dev.Voltage + "mV)";
-                    }
-                    line += "[" + icon + "]";
-                }
-                devInfos.Add(line);
+                devInfos.Add(BuildTrayTooltipLine(dev, perLineBudget));
             }
             string trayText = string.Join("\r\n", devInfos.ToArray());
             if (trayText.Length > 63)
@@ -1266,21 +1393,72 @@ namespace LogitechBatteryMonitor
             }
         }
 
+        private string BuildTrayTooltipLine(LogiDevice dev, int maxChars)
+        {
+            if (maxChars < 12) maxChars = 12;
+
+            if (dev.Offline)
+            {
+                string status = L("status_disconnected");
+                int nameBudget = Math.Max(4, maxChars - status.Length - 4);
+                return CompactTrayLabel(dev.DeviceName, nameBudget) + " " + status + "[🔌]";
+            }
+
+            string icon = ChargeEmoji(dev.Charge);
+            string suffix = " " + dev.Soc + "%[" + icon + "]";
+            int labelBudget = Math.Max(4, maxChars - suffix.Length);
+            return CompactTrayLabel(dev.DeviceName, labelBudget) + suffix;
+        }
+
+        private static string CompactTrayLabel(string name, int maxChars)
+        {
+            if (string.IsNullOrEmpty(name)) return "Logitech";
+
+            string label = name.Trim();
+            label = label.Replace("LIGHTSPEED", "LS");
+            label = label.Replace("Lightspeed", "LS");
+            label = label.Replace("WIRELESS", "WL");
+            label = label.Replace("Wireless", "WL");
+            label = label.Replace("Logitech ", "");
+            while (label.IndexOf("  ", StringComparison.Ordinal) >= 0)
+            {
+                label = label.Replace("  ", " ");
+            }
+
+            if (label.Length <= maxChars) return label;
+            if (maxChars <= 3) return label.Substring(0, maxChars);
+            return label.Substring(0, maxChars - 3) + "...";
+        }
+
         // ==========================================
         // --- 带有超时取消的非阻塞 USB 读写 ---
         // ==========================================
-        // 构建并发送一个 HID++ 2.0 长报告 (固定 20 字节)，返回 20 字节响应或 null。
-        // 报文布局：[0]=Report ID 0x11，[1]=设备索引，[2]=特征索引，[3]=功能号<<4，[4..]=载荷。
+        // 构建并发送一个 HID++ 请求，按当前端点能力选择：
+        //   - long report:  Report ID 0x11，最少 20 字节
+        //   - short report: Report ID 0x10，固定 7 字节
+        // 报文布局统一为：[0]=Report ID，[1]=设备索引，[2]=特征索引，[3]=功能号<<4，[4..]=载荷。
+        // allowShort=true 时，若端点不支持 long 且该请求/应答都能装进 7 字节，则允许回退到 short。
         // 无 out 重载：用于已连通通道上的特征/名字查询，不关心 rtt 与写失败细分。
         private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, params byte[] payload)
         {
             int rtt;
-            return SendHidpp(handle, deviceIndex, featIndex, func, timeoutMs, out rtt, payload);
+            return SendHidpp(handle, deviceIndex, featIndex, func, timeoutMs, false, out rtt, payload);
+        }
+
+        private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, bool allowShort, params byte[] payload)
+        {
+            int rtt;
+            return SendHidpp(handle, deviceIndex, featIndex, func, timeoutMs, allowShort, out rtt, payload);
         }
 
         // 主签名：通过 out rttMs 回传本次收发的实际耗时 (ms)。
-        // 约定 rttMs = -1 表示 WriteFile 失败 (端点不收长报告)，>=0 表示写成功后的读耗时。
+        // 约定 rttMs = -1 表示当前端点不支持本次请求所需的 HID++ 报告格式，>=0 表示写成功后的读耗时。
         private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, out int rttMs, params byte[] payload)
+        {
+            return SendHidpp(handle, deviceIndex, featIndex, func, timeoutMs, false, out rttMs, payload);
+        }
+
+        private byte[] SendHidpp(IntPtr handle, int deviceIndex, int featIndex, int func, int timeoutMs, bool allowShort, out int rttMs, params byte[] payload)
         {
             // 报告缓冲长度必须严格等于端点的 output/inputReportByteLength，否则 WriteFile 报 err=87。
             // 这对长度由打开 handle 后取 caps 的调用方 (SetReportLengthsFromHandle) 写入
@@ -1288,16 +1466,40 @@ namespace LogitechBatteryMonitor
             // 恰好是 20，历史上一直硬编码于此。
             int outLen = curOutReportLen > 0 ? curOutReportLen : 20;
             int inLen = curInReportLen > 0 ? curInReportLen : 20;
+            int payloadLen = payload != null ? payload.Length : 0;
+            bool supportsLong = SupportsHidppLongReport();
+            bool supportsShort = SupportsHidppShortReport();
+            bool useShort = false;
 
-            // HID++ 报文本体固定写在前 20 字节，其余补零到端点要求的 outLen
+            if (supportsLong)
+            {
+                useShort = false;
+            }
+            else if (allowShort && supportsShort && payloadLen <= 3)
+            {
+                useShort = true;
+                outLen = HIDPP_SHORT_REPORT_LEN;
+                inLen = HIDPP_SHORT_REPORT_LEN;
+            }
+            else
+            {
+                rttMs = -1;
+                string need = allowShort ? "当前请求至少需要 HID++ long report 0x11 / 20 bytes" : "当前请求明确要求 HID++ long report 0x11 / 20 bytes";
+                LogDebug("    [HID++] " + need + "，但端点 outLen=" + curOutReportLen + " inLen=" + curInReportLen + " (" + DescribeHidppReportSupport() + ")");
+                return null;
+            }
+
+            // HID++ 报文本体写在报告头部；long 报告补零到端点要求的 outLen，short 固定 7 字节。
             byte[] req = new byte[outLen];
-            req[0] = 0x11;
+            byte funcSw = (byte)((func << 4) | (deviceIndex == 0xFF ? 0x00 : HIDPP_SOFTWARE_ID));
+            req[0] = useShort ? HIDPP_SHORT_REPORT_ID : HIDPP_LONG_REPORT_ID;
             req[1] = (byte)deviceIndex;
             req[2] = (byte)featIndex;
-            req[3] = (byte)(func << 4);
+            req[3] = funcSw;
             if (payload != null)
             {
-                for (int i = 0; i < payload.Length && 4 + i < 20 && 4 + i < outLen; i++) req[4 + i] = payload[i];
+                int bodyLimit = useShort ? HIDPP_SHORT_REPORT_LEN : HIDPP_LONG_REPORT_LEN;
+                for (int i = 0; i < payload.Length && 4 + i < bodyLimit && 4 + i < outLen; i++) req[4 + i] = payload[i];
             }
 
             rttMs = -1;
@@ -1309,11 +1511,10 @@ namespace LogitechBatteryMonitor
                 int writeErr = Marshal.GetLastWin32Error();
                 // 某些罗技厂商端点 (如 PRO X 2 的 0xFF13) 拒绝 WriteFile (err=1/87)，
                 // 但接受 HidD_SetOutputReport (走 IOCTL 控制通道而非 write 管道)。回退再试一次。
-                // 仅当 WriteFile 与 SetOutputReport 都失败，才算端点结构性不收长报告 (rttMs 保持 -1，
-                // 上层据此判 PROBE_WRITE_FAILED 永久跳过)。
+                // 仅当 WriteFile 与 SetOutputReport 都失败，才算当前请求无法在此报告格式下发出 (rttMs 保持 -1)。
                 bool setOk = HidD_SetOutputReport(handle, req, (uint)req.Length);
                 int setErr = setOk ? 0 : Marshal.GetLastWin32Error();
-                LogDebug("    [发送] outLen=" + outLen + " WriteFile失败 err=" + writeErr
+                LogDebug("    [发送] reportId=0x" + req[0].ToString("X2") + " outLen=" + outLen + " WriteFile失败 err=" + writeErr
                     + " → SetOutputReport " + (setOk ? "成功" : "也失败 err=" + setErr));
                 if (!setOk)
                 {
@@ -1327,39 +1528,245 @@ namespace LogitechBatteryMonitor
             // 计时从写出后开始，到读完成结束，即设备的实际回包延迟
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
-            bool completed = false;
-            ThreadPool.QueueUserWorkItem((state) =>
+            int minRead = useShort ? HIDPP_SHORT_REPORT_LEN : HIDPP_LONG_REPORT_LEN;
+            int expectedReportId = useShort ? HIDPP_SHORT_REPORT_ID : HIDPP_LONG_REPORT_ID;
+            int deadlineTick = Environment.TickCount + timeoutMs;
+            while (true)
             {
-                Thread.Sleep(timeoutMs);
-                if (!completed)
-                {
-                    CancelIoEx(handle, IntPtr.Zero);
-                }
-            });
+                int remainingMs = unchecked(deadlineTick - Environment.TickCount);
+                if (remainingMs <= 0) break;
 
-            bool readOk = ReadFile(handle, readBuf, (uint)readBuf.Length, out read, IntPtr.Zero);
-            completed = true;
+                bool completed = false;
+                ThreadPool.QueueUserWorkItem((state) =>
+                {
+                    Thread.Sleep(remainingMs);
+                    if (!completed)
+                    {
+                        CancelIoEx(handle, IntPtr.Zero);
+                    }
+                });
+
+                bool readOk = ReadFile(handle, readBuf, (uint)readBuf.Length, out read, IntPtr.Zero);
+                completed = true;
+                if (readOk && read >= minRead)
+                {
+                    if (IsExpectedHidppResponse(readBuf, (int)read, expectedReportId, (byte)deviceIndex, (byte)featIndex, funcSw))
+                    {
+                        sw.Stop();
+                        rttMs = (int)sw.ElapsedMilliseconds;
+                        if (useShort)
+                        {
+                            if (readBuf.Length == HIDPP_SHORT_REPORT_LEN) return readBuf;
+                            byte[] rs = new byte[HIDPP_SHORT_REPORT_LEN];
+                            Array.Copy(readBuf, rs, HIDPP_SHORT_REPORT_LEN);
+                            return rs;
+                        }
+                        if (readBuf.Length == HIDPP_LONG_REPORT_LEN) return readBuf;
+                        byte[] r = new byte[HIDPP_LONG_REPORT_LEN];
+                        Array.Copy(readBuf, r, HIDPP_LONG_REPORT_LEN);
+                        return r;
+                    }
+
+                    deadlineTick = Environment.TickCount + timeoutMs;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
             sw.Stop();
             rttMs = (int)sw.ElapsedMilliseconds;
-
-            // HID++ 应答本体就是前 20 字节，后面是 padding。读够 20 字节即视为有效，
-            // 统一返回 20 字节缓冲供上层按固定偏移解析 (response[2..6] 等)。
-            if (readOk && read >= 20)
-            {
-                if (readBuf.Length == 20) return readBuf;
-                byte[] r = new byte[20];
-                Array.Copy(readBuf, r, 20);
-                return r;
-            }
             // ReadFile 读超时/不回包：对走 SetOutputReport 的端点 (如 PRO X 2)，应答需用
             // HidD_GetInputReport 从控制通道取。兜底再读一次。
             if (HidD_GetInputReport(handle, readBuf, (uint)readBuf.Length))
             {
-                byte[] r = new byte[20];
-                Array.Copy(readBuf, r, 20);
-                return r;
+                if (IsExpectedHidppResponse(readBuf, readBuf.Length, expectedReportId, (byte)deviceIndex, (byte)featIndex, funcSw))
+                {
+                    if (useShort)
+                    {
+                        byte[] rs = new byte[HIDPP_SHORT_REPORT_LEN];
+                        Array.Copy(readBuf, rs, HIDPP_SHORT_REPORT_LEN);
+                        return rs;
+                    }
+                    byte[] r = new byte[HIDPP_LONG_REPORT_LEN];
+                    Array.Copy(readBuf, r, HIDPP_LONG_REPORT_LEN);
+                    return r;
+                }
             }
             return null;
+        }
+
+        private static bool IsExpectedHidppResponse(byte[] buffer, int length, int expectedReportId, byte expectedDeviceIndex, byte expectedFeatIndex, byte expectedFuncSw)
+        {
+            if (buffer == null || length < 4) return false;
+            if (buffer[0] != expectedReportId || buffer[1] != expectedDeviceIndex) return false;
+            if (buffer[2] == expectedFeatIndex && buffer[3] == expectedFuncSw) return true;
+
+            if (length >= 6)
+            {
+                // HID++ 2.0 error: [reportId, dev, 0xFF, featIdx, func|swId, err]
+                if (buffer[2] == 0xFF && buffer[3] == expectedFeatIndex && buffer[4] == expectedFuncSw) return true;
+                // HID++ 1.0 error on short path: [reportId, dev, 0x8F, subId, address, err]
+                if (buffer[2] == 0x8F && buffer[3] == expectedFeatIndex && buffer[4] == expectedFuncSw) return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsHidppErrorResponse(byte[] response)
+        {
+            return response != null && response.Length >= 6 && (response[2] == 0xFF || response[2] == 0x8F);
+        }
+
+        private byte[] SendHidppRaw(IntPtr handle, int deviceIndex, byte subId, byte address, int timeoutMs, bool forceShortReport, params byte[] payload)
+        {
+            int outLen = forceShortReport ? HIDPP_SHORT_REPORT_LEN : (curOutReportLen > 0 ? curOutReportLen : HIDPP_LONG_REPORT_LEN);
+            int inLen = forceShortReport ? HIDPP_SHORT_REPORT_LEN : (curInReportLen > 0 ? curInReportLen : HIDPP_LONG_REPORT_LEN);
+            byte reportId = forceShortReport ? HIDPP_SHORT_REPORT_ID : HIDPP_LONG_REPORT_ID;
+
+            byte[] req = new byte[outLen];
+            req[0] = reportId;
+            req[1] = (byte)deviceIndex;
+            req[2] = subId;
+            req[3] = address;
+            if (payload != null)
+            {
+                for (int i = 0; i < payload.Length && 4 + i < req.Length; i++) req[4 + i] = payload[i];
+            }
+
+            uint written;
+            bool writeOk = WriteFile(handle, req, (uint)req.Length, out written, IntPtr.Zero) && written == req.Length;
+            if (!writeOk)
+            {
+                if (!HidD_SetOutputReport(handle, req, (uint)req.Length)) return null;
+            }
+
+            byte[] readBuf = new byte[inLen];
+            uint read = 0;
+            int deadlineTick = Environment.TickCount + timeoutMs;
+            while (true)
+            {
+                int remainingMs = unchecked(deadlineTick - Environment.TickCount);
+                if (remainingMs <= 0) break;
+
+                bool completed = false;
+                ThreadPool.QueueUserWorkItem((state) =>
+                {
+                    Thread.Sleep(remainingMs);
+                    if (!completed) CancelIoEx(handle, IntPtr.Zero);
+                });
+
+                bool readOk = ReadFile(handle, readBuf, (uint)readBuf.Length, out read, IntPtr.Zero);
+                completed = true;
+                if (!readOk || read < 4) break;
+
+                if (readBuf[0] == reportId && readBuf[1] == (byte)deviceIndex)
+                {
+                    if ((readBuf[2] == subId && readBuf[3] == address)
+                        || (read >= 6 && readBuf[2] == 0x8F && readBuf[3] == subId && readBuf[4] == address)
+                        || (read >= 6 && readBuf[2] == 0xFF && readBuf[3] == subId && readBuf[4] == address))
+                    {
+                        byte[] resp = new byte[read];
+                        Array.Copy(readBuf, resp, (int)read);
+                        return resp;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private HashSet<int> DiscoverReceiverChildSlots(IntPtr handle, string path)
+        {
+            var slots = new HashSet<int>();
+            if (curOutReportLen != HIDPP_SHORT_REPORT_LEN || curInReportLen != HIDPP_SHORT_REPORT_LEN)
+            {
+                return slots;
+            }
+
+            SendHidppRaw(handle, 0xFF, 0x81, 0x02, 300, true);
+            SendHidppRaw(handle, 0xFF, 0x80, 0x00, 300, true, 0x00, 0x01, 0x00);
+            SendHidppRaw(handle, 0xFF, 0x80, 0x02, 300, true, 0x02);
+
+            int deadlineTick = Environment.TickCount + 600;
+            byte[] readBuf = new byte[HIDPP_SHORT_REPORT_LEN];
+            while (true)
+            {
+                int remainingMs = unchecked(deadlineTick - Environment.TickCount);
+                if (remainingMs <= 0) break;
+
+                uint read = 0;
+                bool completed = false;
+                ThreadPool.QueueUserWorkItem((state) =>
+                {
+                    Thread.Sleep(remainingMs);
+                    if (!completed) CancelIoEx(handle, IntPtr.Zero);
+                });
+
+                bool readOk = ReadFile(handle, readBuf, (uint)readBuf.Length, out read, IntPtr.Zero);
+                completed = true;
+                if (!readOk || read < 5) break;
+                if (readBuf[0] != HIDPP_SHORT_REPORT_ID && readBuf[0] != HIDPP_LONG_REPORT_ID) continue;
+
+                if (readBuf[2] == 0x41)
+                {
+                    bool connected = (readBuf[4] & 0x40) == 0;
+                    LogDebug("    [Receiver] child-notify raw: " + HexDump(readBuf));
+                    if (connected)
+                    {
+                        slots.Add(readBuf[1]);
+                    }
+                }
+            }
+
+            string receiverGroup = ReceiverGroupTag(ShortTagFromPath(path));
+            if (slots.Count > 0)
+            {
+                receiverChildSlotHints[receiverGroup] = slots;
+                LogDebug("    [Receiver] 发现子通道: " + string.Join(", ", new List<int>(slots).ConvertAll(s => s.ToString()).ToArray()));
+            }
+            else if (!receiverChildSlotHints.ContainsKey(receiverGroup))
+            {
+                receiverChildSlotHints[receiverGroup] = slots;
+            }
+            return slots;
+        }
+
+        private List<int> BuildCandidateChannels(string path)
+        {
+            var channels = new List<int>();
+            channels.Add(0xFF);
+
+            HashSet<int> hints;
+            if (receiverChildSlotHints.TryGetValue(ReceiverGroupTag(ShortTagFromPath(path)), out hints) && hints != null && hints.Count > 0)
+            {
+                foreach (int slot in hints)
+                {
+                    if (slot >= 0 && slot <= 6 && !channels.Contains(slot)) channels.Add(slot);
+                }
+            }
+
+            for (int slot = 0; slot <= 6; slot++)
+            {
+                if (!channels.Contains(slot)) channels.Add(slot);
+            }
+            return channels;
+        }
+
+        private static string ReceiverGroupTag(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return tag;
+            int p = tag.LastIndexOf(" col", StringComparison.OrdinalIgnoreCase);
+            return p > 0 ? tag.Substring(0, p) : tag;
+        }
+
+        private static string HexDump(byte[] data)
+        {
+            if (data == null || data.Length == 0) return "<null>";
+            string[] parts = new string[data.Length];
+            for (int i = 0; i < data.Length; i++) parts[i] = data[i].ToString("X2");
+            return string.Join(" ", parts);
         }
 
         // 在完整 LoadConfig 之前，仅从 config.json 轻量探出 debugEnabled 开关。
@@ -1625,7 +2032,6 @@ namespace LogitechBatteryMonitor
                 var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
                 AppConfig cfg = serializer.Deserialize<AppConfig>(json);
                 if (cfg == null) return;
-
                 showVoltage = cfg.showVoltage;
                 debugEnabled = cfg.debugEnabled;
                 historyEnabled = cfg.historyEnabled;
@@ -1655,7 +2061,12 @@ namespace LogitechBatteryMonitor
                             probeCache[kv.Key] = kv.Value;
                         }
                     }
+                    bool normalized = NormalizeProbeCache();
                     LogDebug("从配置加载了 " + probeCache.Count + " 个已记住的设备位置.");
+                    if (normalized)
+                    {
+                        SaveConfig();
+                    }
                 }
 
                 // 电压映射表：从 config 读取并严格校验。
@@ -1692,6 +2103,7 @@ namespace LogitechBatteryMonitor
         {
             try
             {
+                NormalizeProbeCache();
                 var sb = new System.Text.StringBuilder();
                 sb.Append("{\r\n");
                 sb.Append("  \"showVoltage\": ").Append(showVoltage ? "true" : "false").Append(",\r\n");
@@ -1755,10 +2167,36 @@ namespace LogitechBatteryMonitor
             return sb.ToString();
         }
 
-        // 从设备接口路径提取一个简短可读的标识，作为调试日志里区分接口的标签。
-        // 例: "\\?\hid#vid_046d&pid_c539&mi_02&col02#..." -> "pid_c539 mi_02 col02"
-        // 拿不到任何字段时回退用路径尾部哈希，至少保证不同接口标签不同。
+        // 从设备接口路径提取一个简短可读且稳定区分物理设备的标识。
+        // 例: "\\?\hid#vid_046d&pid_c547&mi_02&col02#7&268a24c2&0&0001#{...}"
+        //  -> "pid_c547 mi_02 col02 node_7_268A24C2_0_0001"
+        // 仅用 pid/mi/col 会把同型号多台设备折叠到同一缓存键上；追加 HID 实例段可避免冲突。
         private static string ShortTagFromPath(string path)
+        {
+            string legacy = LegacyShortTagFromPath(path);
+            if (string.IsNullOrEmpty(path)) return legacy;
+
+            int firstHash = path.IndexOf('#');
+            if (firstHash < 0) return legacy;
+            int secondHash = path.IndexOf('#', firstHash + 1);
+            if (secondHash < 0) return legacy;
+            int thirdHash = path.IndexOf('#', secondHash + 1);
+            if (thirdHash < 0) return legacy;
+
+            string instance = path.Substring(secondHash + 1, thirdHash - secondHash - 1).Trim();
+            if (string.IsNullOrEmpty(instance)) return legacy;
+
+            var sb = new System.Text.StringBuilder(instance.Length);
+            foreach (char ch in instance)
+            {
+                if (char.IsLetterOrDigit(ch)) sb.Append(char.ToUpperInvariant(ch));
+                else if (ch == '&') sb.Append('_');
+            }
+            if (sb.Length == 0) return legacy;
+            return legacy + ProbeTagNodeSuffix + sb.ToString();
+        }
+
+        private static string LegacyShortTagFromPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return "?";
             var parts = new List<string>();
@@ -1773,6 +2211,103 @@ namespace LogitechBatteryMonitor
             }
             if (parts.Count > 0) return string.Join(" ", parts.ToArray());
             return "hash" + (path.GetHashCode() & 0xFFFF).ToString("X4");
+        }
+
+        private static string MakeProbeCacheKey(string tag, int deviceIndex, bool keepLegacyTag)
+        {
+            if (keepLegacyTag || deviceIndex == 0xFF) return tag;
+            return tag + ProbeCacheChildSuffix + deviceIndex;
+        }
+
+        private static string BaseTagFromProbeCacheKey(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return key;
+            int p = key.LastIndexOf(ProbeCacheChildSuffix, StringComparison.OrdinalIgnoreCase);
+            if (p <= 0) return key;
+            int parsed;
+            return int.TryParse(key.Substring(p + ProbeCacheChildSuffix.Length), out parsed) ? key.Substring(0, p) : key;
+        }
+
+        private static string StripNodeSuffix(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return tag;
+            int p = tag.LastIndexOf(ProbeTagNodeSuffix, StringComparison.OrdinalIgnoreCase);
+            return p > 0 ? tag.Substring(0, p) : tag;
+        }
+
+        private bool NormalizeProbeCache()
+        {
+            bool changed = false;
+            var keys = new List<string>(probeCache.Keys);
+            foreach (string key in keys)
+            {
+                ProbeInfo legacyInfo;
+                if (!probeCache.TryGetValue(key, out legacyInfo) || legacyInfo == null) continue;
+
+                string baseTag = BaseTagFromProbeCacheKey(key);
+                if (!string.Equals(baseTag, StripNodeSuffix(baseTag), StringComparison.OrdinalIgnoreCase)) continue;
+
+                var matches = new List<KeyValuePair<string, ProbeInfo>>();
+                foreach (var kv in probeCache)
+                {
+                    if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) || kv.Value == null) continue;
+
+                    string candidateBaseTag = BaseTagFromProbeCacheKey(kv.Key);
+                    if (string.Equals(candidateBaseTag, baseTag, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(StripNodeSuffix(candidateBaseTag), baseTag, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (kv.Value.DeviceIndex != legacyInfo.DeviceIndex) continue;
+                    matches.Add(kv);
+                }
+
+                if (matches.Count > 1 && !string.IsNullOrEmpty(legacyInfo.FullName))
+                {
+                    var namedMatches = matches.FindAll(kv => string.Equals(kv.Value.FullName, legacyInfo.FullName, StringComparison.OrdinalIgnoreCase));
+                    if (namedMatches.Count == 1)
+                    {
+                        matches = namedMatches;
+                    }
+                }
+
+                if (matches.Count > 1 && !string.IsNullOrEmpty(legacyInfo.Alias))
+                {
+                    var aliasMatches = matches.FindAll(kv => string.Equals(kv.Value.Alias, legacyInfo.Alias, StringComparison.OrdinalIgnoreCase));
+                    if (aliasMatches.Count == 1)
+                    {
+                        matches = aliasMatches;
+                    }
+                }
+
+                if (matches.Count != 1) continue;
+
+                ProbeInfo specificInfo = matches[0].Value;
+                if (!string.IsNullOrEmpty(legacyInfo.Alias) && string.IsNullOrEmpty(specificInfo.Alias))
+                {
+                    specificInfo.Alias = legacyInfo.Alias;
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(legacyInfo.FullName) && string.IsNullOrEmpty(specificInfo.FullName))
+                {
+                    specificInfo.FullName = legacyInfo.FullName;
+                    changed = true;
+                }
+
+                probeCache.Remove(key);
+                changed = true;
+            }
+            return changed;
+        }
+
+        private List<KeyValuePair<string, ProbeInfo>> GetProbeCacheEntriesForTag(string tag)
+        {
+            var list = new List<KeyValuePair<string, ProbeInfo>>();
+            foreach (var kv in probeCache)
+            {
+                if (string.Equals(BaseTagFromProbeCacheKey(kv.Key), tag, StringComparison.OrdinalIgnoreCase))
+                {
+                    list.Add(kv);
+                }
+            }
+            return list;
         }
 
         // 把特征码格式化为十六进制字符串 (如 0x1001)，写入 config 便于人眼识别
