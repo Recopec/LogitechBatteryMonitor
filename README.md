@@ -42,6 +42,7 @@ These have been verified to report battery on real hardware. Other Logitech HID+
 | G933 Gaming Wireless Headset | Lightspeed receiver | HID++ `0x1F20` (voltage) |
 | G903 LIGHTSPEED Wireless Mouse w/ HERO | Lightspeed receiver | HID++ `0x1001` (voltage) |
 | PRO X 2 LIGHTSPEED Headset | Lightspeed receiver | Centurion (vendor-specific) |
+| Performance MX | Unifying receiver | HID++ 1.0 (register `0x07`, 4-step level) |
 
 ### Charge-state behavior (measured)
 
