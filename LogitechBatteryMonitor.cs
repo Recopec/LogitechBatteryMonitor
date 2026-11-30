@@ -198,6 +198,13 @@ namespace LogitechBatteryMonitor
         // 用一个不与任何真实 HID++ 特征码冲突的哨兵值标记此类设备，使其复用现有的探测/缓存/轮询机制，
         // 同时在 TryReadDeviceBattery 与 ProbeAndGetDeviceInfo 里分流到 Centurion 收发路径。
         private const int FEATURE_CENTURION = 0xCE17;
+
+        // HID++ 1.0 哨兵特征码。较老的优联 (Unifying) 鼠标 (如 Performance MX、M705、M510 等) 不支持 HID++ 2.0 特征，
+        // 电量通过接收器的短报告端点 (usagePage 0xFF00 / usage 0x01 / 报告 ID 0x10, 7 字节) 读寄存器 0x07。
+        // 寄存器 0x07 的编码依据开源项目 Solaar：data[0] 为 1/3/5/7 四档电量，data[1] 为充电状态。
+        // 同样用哨兵值复用探测/缓存/轮询机制；DeviceIndex 记录接收器槽位 (1..6)。
+        private const int FEATURE_HIDPP10 = 0xCE10;
+        private const int HIDPP10_REG_BATTERY_STATUS = 0x07;
         private const int CENTURION_FRAME = 64;       // Centurion 帧固定 64 字节
         private const byte CENTURION_REPORT_ID = 0x51; // 端点声明的输出/输入报告 ID
 
@@ -634,6 +641,12 @@ namespace LogitechBatteryMonitor
                     return ReadCenturionBattery(handle, dev);
                 }
 
+                // HID++ 1.0 老款优联鼠标：走接收器短报告端点读寄存器 0x07
+                if (dev.FeatureId == FEATURE_HIDPP10)
+                {
+                    return ReadHidpp10Battery(handle, dev);
+                }
+
                 // 1004 协议读电量用 Function 0x01，其余特征用 Function 0x00 (SendHidpp 内部会 <<4)
                 int func = dev.FeatureId == 0x1004 ? 0x01 : 0x00;
                 byte[] response = SendHidpp(handle, dev.DeviceIndex, dev.FeatureIndex, func, 1500);
@@ -903,6 +916,13 @@ namespace LogitechBatteryMonitor
                     return PROBE_SKIP;
                 }
 
+                // 1.4 HID++ 1.0 短报告端点 (outLen=7)：长报告 (0x11) 在此永远写失败，
+                //     老款优联鼠标的寄存器读写与错误应答只走这个端点，单独探测。
+                if (probeUsagePage == 0xFF00 && curOutReportLen == 7 && curInReportLen == 7)
+                {
+                    return ProbeHidpp10(handle, path, out featureId, out featureIndex, out deviceIndex, out deviceName);
+                }
+
                 // 1.5 Centurion 端点优先：PRO X 2 等设备的电量走私有 Centurion 协议 (usagePage 0xFFA0,
                 //     报告 ID 0x51, 64B)，不走 HID++。在此端点上先试 Centurion 裸包电量读，成功则直接
                 //     标记为哨兵特征 FEATURE_CENTURION 录入；不成功 (如该 0xFFA0 不是电量端点) 再走 HID++。
@@ -1011,6 +1031,199 @@ namespace LogitechBatteryMonitor
             // 若是写失败 (结构性，端点不收长报告) → 可永久跳过；
             // 否则是控制端点连通但当前无电池数据 (如鼠标休眠的假连通) → 需后续重试，不缓存
             return writeFailedStructural ? PROBE_SKIP : PROBE_NO_BATTERY;
+        }
+
+        // ==========================================
+        // --- HID++ 1.0 (老款优联鼠标) ---
+        // ==========================================
+        // 读一个 HID++ 1.0 短寄存器：发 10 <idx> 81 <reg> 00 00 00，应答为 10 <idx> 81 <reg> d0 d1 d2，
+        // 错误应答为 10 <idx> 8F 81 <reg> <errcode> 00 (errcode 0x09 = 槽位设备当前未连接/休眠)。
+        // 返回 1=成功 (data 为 7 字节应答)，2=错误应答 (errCode 有效)，0=超时无应答，-1=写失败。
+        private int Hidpp10ReadRegister(IntPtr handle, int deviceIndex, int reg, int timeoutMs, out byte[] data, out int errCode)
+        {
+            data = null;
+            errCode = 0;
+            byte[] req = new byte[] { 0x10, (byte)deviceIndex, 0x81, (byte)reg, 0x00, 0x00, 0x00 };
+            uint written;
+            if (!WriteFile(handle, req, (uint)req.Length, out written, IntPtr.Zero) || written != req.Length)
+            {
+                if (!HidD_SetOutputReport(handle, req, (uint)req.Length)) return -1;
+            }
+
+            bool[] done = new bool[] { false }; // 本次调用专属标志，避免旧计时线程误取消后续调用的 IO
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                Thread.Sleep(timeoutMs);
+                if (!done[0]) CancelIoEx(handle, IntPtr.Zero);
+            });
+
+            try
+            {
+                while (true)
+                {
+                    byte[] buf = new byte[7];
+                    uint read;
+                    if (!ReadFile(handle, buf, (uint)buf.Length, out read, IntPtr.Zero) || read < 7) return 0;
+                    if (buf[0] != 0x10 || buf[1] != deviceIndex) continue; // 其它槽位/通知，忽略
+                    if (buf[2] == 0x81 && buf[3] == reg) { data = buf; return 1; }
+                    if (buf[2] == 0x8F && buf[3] == 0x81 && buf[4] == reg) { errCode = buf[5]; return 2; }
+                }
+            }
+            finally
+            {
+                done[0] = true;
+            }
+        }
+
+        // 探测短报告端点上的 HID++ 1.0 设备：逐槽位 (1..6) 读电量寄存器 0x07，
+        // 第一个正常应答的槽位即为目标设备。
+        private int ProbeHidpp10(IntPtr handle, string path, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
+        {
+            featureId = 0;
+            featureIndex = 0;
+            deviceIndex = 0xFF;
+            deviceName = "罗技设备";
+            bool sawOfflineSlot = false;
+
+            for (int slot = 1; slot <= 6; slot++)
+            {
+                byte[] data;
+                int err;
+                int r = Hidpp10ReadRegister(handle, slot, HIDPP10_REG_BATTERY_STATUS, PROBE_TIMEOUT_MS, out data, out err);
+                if (r == -1)
+                {
+                    LogDebug("  HID++ 1.0 短报告写入失败 → 跳过该接口");
+                    return PROBE_SKIP;
+                }
+                if (r == 1)
+                {
+                    LogDebug("  HID++ 1.0 槽位 " + slot + " 电量寄存器 0x07 应答 " + BitConverter.ToString(data));
+                    featureId = FEATURE_HIDPP10;
+                    featureIndex = 1; // 哨兵：>0 以满足缓存录入条件
+                    deviceIndex = slot;
+                    string name = GetHidpp10Name(handle, path, slot);
+                    if (!string.IsNullOrEmpty(name)) deviceName = name;
+                    return PROBE_SUCCESS;
+                }
+                if (r == 2 && err == 0x09)
+                {
+                    LogDebug("  HID++ 1.0 槽位 " + slot + " 已配对但当前未连接/休眠 (错误码 0x09)");
+                    sawOfflineSlot = true;
+                }
+                else
+                {
+                    LogDebug("  HID++ 1.0 槽位 " + slot + (r == 2 ? " 错误码 0x" + err.ToString("X2") : " 无应答"));
+                }
+            }
+
+            // 有槽位只是暂时离线 (鼠标休眠/关机)：不缓存，下轮重探；否则本端点没有 HID++ 1.0 设备，永久跳过
+            return sawOfflineSlot ? PROBE_NO_BATTERY : PROBE_SKIP;
+        }
+
+        // 读取 HID++ 1.0 设备的名字：请求走短端点 (10 FF 83 B5 <0x40+slot-1>)，
+        // 应答 (11 FF 83 B5 <sub> <len> <name...>) 出现在同接口的长报告端点上，需另开 handle 读取。
+        // 长端点路径由短端点路径推导 (col01→col02，实例号 0000→0001)；推导失败或读不到则返回 null。
+        private string GetHidpp10Name(IntPtr shortHandle, string shortPath, int slot)
+        {
+            IntPtr longHandle = new IntPtr(-1);
+            try
+            {
+                string longPath = shortPath.Replace("&col01#", "&col02#");
+                int p = longPath.LastIndexOf("&0000#", StringComparison.Ordinal);
+                if (longPath == shortPath || p < 0) return null;
+                longPath = longPath.Substring(0, p) + "&0001#" + longPath.Substring(p + 6);
+
+                longHandle = CreateFile(longPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (longHandle == new IntPtr(-1)) return null;
+
+                byte sub = (byte)(0x40 + slot - 1);
+                byte[] req = new byte[] { 0x10, 0xFF, 0x83, 0xB5, sub, 0x00, 0x00 };
+                uint written;
+                if (!WriteFile(shortHandle, req, (uint)req.Length, out written, IntPtr.Zero)) return null;
+
+                IntPtr lh = longHandle;
+                bool[] done = new bool[] { false };
+                ThreadPool.QueueUserWorkItem((state) =>
+                {
+                    Thread.Sleep(1000);
+                    if (!done[0]) CancelIoEx(lh, IntPtr.Zero);
+                });
+                try
+                {
+                    while (true)
+                    {
+                        byte[] buf = new byte[20];
+                        uint read;
+                        if (!ReadFile(longHandle, buf, (uint)buf.Length, out read, IntPtr.Zero) || read < 7) return null;
+                        if (buf[0] == 0x11 && buf[1] == 0xFF && buf[2] == 0x83 && buf[3] == 0xB5 && buf[4] == sub)
+                        {
+                            int len = Math.Min((int)buf[5], 14);
+                            if (len <= 0) return null;
+                            return System.Text.Encoding.ASCII.GetString(buf, 6, len).Trim();
+                        }
+                    }
+                }
+                finally
+                {
+                    done[0] = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("  HID++ 1.0 读取设备名异常: " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                if (longHandle != new IntPtr(-1)) CloseHandle(longHandle);
+            }
+        }
+
+        // 轮询读取 HID++ 1.0 电量 (寄存器 0x07)。电量只有四档 (1/3/5/7)，按 Solaar 的近似取 5/20/50/90%。
+        // 槽位离线/休眠 (错误 0x09 或无应答) 视为断连 (RawDisconnected)，沿用现有去抖。
+        private bool ReadHidpp10Battery(IntPtr handle, LogiDevice dev)
+        {
+            byte[] data;
+            int err;
+            int r = Hidpp10ReadRegister(handle, dev.DeviceIndex, HIDPP10_REG_BATTERY_STATUS, 1500, out data, out err);
+            if (r == -1) return false;
+
+            if (r != 1)
+            {
+                // 记住的槽位没应答：设备可能换到了别的槽位，扫一遍其它槽位
+                for (int slot = 1; slot <= 6 && r != 1; slot++)
+                {
+                    if (slot == dev.DeviceIndex) continue;
+                    int e2;
+                    byte[] d2;
+                    if (Hidpp10ReadRegister(handle, slot, HIDPP10_REG_BATTERY_STATUS, 400, out d2, out e2) == 1)
+                    {
+                        dev.DeviceIndex = slot;
+                        data = d2;
+                        r = 1;
+                    }
+                }
+            }
+
+            if (r != 1)
+            {
+                dev.Voltage = 0;
+                dev.Soc = 0;
+                dev.Charge = ChargeState.Discharging;
+                dev.RawDisconnected = true;
+                return true;
+            }
+
+            int level = data[4];
+            int chg = data[5];
+            dev.Voltage = 0;
+            dev.RawDisconnected = false;
+            dev.Soc = level >= 7 ? 90 : level >= 5 ? 50 : level >= 3 ? 20 : 5;
+            if (chg == 0x22) dev.Charge = ChargeState.Full;
+            else if (chg == 0x20 || chg == 0x21) dev.Charge = ChargeState.Charging;
+            else if (chg == 0x23 || chg == 0x24) dev.Charge = ChargeState.ChargingFault;
+            else dev.Charge = ChargeState.Discharging;
+            return true;
         }
 
         // CheckProtocolVersion 的三态返回
