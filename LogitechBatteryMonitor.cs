@@ -306,6 +306,7 @@ namespace LogitechBatteryMonitor
         {
             public string FullName { get; set; }   // 设备完整型号名 (HID++ 0x0005 原始返回)
             public string Alias { get; set; }      // 用户自定义别名；为空则显示用 FullName
+            public bool Ignored { get; set; }      // 用户忽略/隐藏该设备；保留缓存以便恢复
             public string FeatureId { get; set; }  // 十六进制字符串如 "0x1001"，便于手动查看
             public int FeatureIndex { get; set; }
             public int DeviceIndex { get; set; }
@@ -339,6 +340,7 @@ namespace LogitechBatteryMonitor
             // 菜单项
             { "menu_check_now",   new[] { "立即检测", "Check Now" } },
             { "menu_set_alias",   new[] { "设置别名", "Set Alias" } },
+            { "menu_ignore_devices", new[] { "忽略设备...", "Ignore Devices..." } },
             { "menu_threshold",   new[] { "低电量阈值 ({0}%)", "Low Battery Threshold ({0}%)" } },
             { "menu_interval",    new[] { "轮询间隔 ({0}s)", "Poll Interval ({0}s)" } },
             { "menu_show_voltage",new[] { "显示电压", "Show Voltage" } },
@@ -371,6 +373,10 @@ namespace LogitechBatteryMonitor
             { "alias_none_title", new[] { "设置别名", "Set Alias" } },
             { "alias_none_body",  new[] { "当前没有已连接的罗技设备。\n请先确保设备已连接并被检测到。", "No Logitech device connected.\nPlease make sure a device is connected and detected first." } },
             { "alias_prompt",     new[] { "设备型号: {0}\n\n请输入别名 (留空则恢复使用完整型号名):", "Device: {0}\n\nEnter an alias (leave blank to restore the full model name):" } },
+            // 忽略设备对话框
+            { "ignore_title",     new[] { "忽略设备", "Ignore Devices" } },
+            { "ignore_prompt",    new[] { "勾选要隐藏的设备（不显示在托盘电量列表中，仍保留探测缓存）：", "Check devices to hide (they will not appear in the tray battery list; their cache entry is kept):" } },
+            { "ignore_none_body", new[] { "尚未发现任何罗技设备。\n请先连接设备并等待一次检测。", "No Logitech devices discovered yet.\nConnect a device and wait for one scan." } },
             // 阈值对话框
             { "threshold_title",  new[] { "设置低电量阈值", "Set Low Battery Threshold" } },
             { "threshold_prompt", new[] { "请输入低电量警报阈值 (1-99 的整数百分比):\n当设备电量 <= 此值且处于放电状态时，弹出气泡警报。", "Enter the low battery alert threshold (integer 1-99 %):\nA balloon alert pops when a device is discharging at or below this level." } },
@@ -603,21 +609,24 @@ namespace LogitechBatteryMonitor
                     if (dev.Offline) continue; // 断连/本帧脏读的失效 0%/电压不写入历史，避免污染标定曲线
                     sb.Append(now).Append(',')
                       .Append(CsvField(dev.DeviceName)).Append(',')
-                                            .Append(dev.Soc).Append(',');
-                                        if (dev.Voltage > 0) sb.Append(dev.Voltage);
-                                        sb.Append(',')
-                                            .Append(dev.IsCharging ? "Charging" : "Discharging")
-                                            .Append("\r\n");
-                                }
-
-                                using (var sw = new System.IO.StreamWriter(path, true, new System.Text.UTF8Encoding(true)))
-                                {
-                                        sw.Write(sb.ToString());
-                                }
-                        }
-                        catch (Exception ex)
-                        {
-                                LogDebug("写入电量历史失败: " + ex.Message);
+                      .Append(dev.Soc).Append(',')
+                      .Append(dev.Voltage).Append(',')
+                      .Append(ChargeCsvToken(dev.Charge))
+                      .Append("\r\n");
+                }
+                if (isNew)
+                {
+                    // 带 BOM 写入，确保 Excel 按 UTF-8 解析中文显示名/型号名
+                    System.IO.File.WriteAllText(path, sb.ToString(), new System.Text.UTF8Encoding(true));
+                }
+                else
+                {
+                    System.IO.File.AppendAllText(path, sb.ToString(), new System.Text.UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDebug("写入电量历史失败: " + ex.Message);
             }
         }
 
@@ -860,6 +869,8 @@ namespace LogitechBatteryMonitor
                                 }
 
                                 // 已成功探明的设备：先复用记住的通道/特征。
+                                // 旧版配置键没有 node_ 后缀，先迁移到当前带 node_ 的键，保证休眠设备/别名不丢。
+                                MigrateLegacyProbeCacheEntry(tag);
                                 // 若这是接收器子设备端点 (同一接口下可能挂多个 child)，复用后仍继续探测缺失的通道。
                                 var cachedEntries = GetProbeCacheEntriesForTag(tag);
                                 bool mayHaveMoreChildren = false;
@@ -869,6 +880,11 @@ namespace LogitechBatteryMonitor
                                     {
                                         ProbeInfo cached = cachedEntry.Value;
                                         if (cached == null) continue;
+                                        if (cached.Ignored)
+                                        {
+                                            seenDeviceKeys.Add(cachedEntry.Key);
+                                            continue; // 被忽略的设备不加入本轮扫描
+                                        }
                                         if (seenDeviceKeys.Add(cachedEntry.Key))
                                         {
                                             list.Add(new LogiDevice()
@@ -909,8 +925,9 @@ namespace LogitechBatteryMonitor
 
                                     if (probeResult == PROBE_SKIP)
                                     {
-                                        // 结构性不可用，记入永久跳过集，以后不再探测此接口
-                                        if (cachedEntries.Count == 0) skipPaths.Add(tag);
+                                        // 结构性不可用，记入永久跳过集，以后不再探测此接口；
+                                        // 本轮若已发现设备则不永久跳过，避免后续连缓存都读不到
+                                        if (cachedEntries.Count == 0 && !cacheChanged) skipPaths.Add(tag);
                                         break;
                                     }
                                     if (probeResult != PROBE_SUCCESS)
@@ -926,23 +943,24 @@ namespace LogitechBatteryMonitor
                                         FullName = deviceName
                                     };
                                     string cacheKey = MakeProbeCacheKey(tag, deviceIndex, cachedEntries.Count == 0 && deviceIndex == 0xFF);
+                                    if (!seenDeviceKeys.Add(cacheKey))
+                                    {
+                                        break; // 探测返回已存在设备（非新子设备），避免死循环
+                                    }
                                     probeCache[cacheKey] = info;
                                     cacheChanged = true;
                                     knownDeviceIndices.Add(deviceIndex);
 
-                                    if (seenDeviceKeys.Add(cacheKey))
+                                    list.Add(new LogiDevice()
                                     {
-                                        list.Add(new LogiDevice()
-                                        {
-                                            DevicePath = path,
-                                            Tag = cacheKey,
-                                            FeatureId = featureId,
-                                            FeatureIndex = featureIndex,
-                                            DeviceIndex = deviceIndex,
-                                            FullName = deviceName,
-                                            DeviceName = DisplayNameOf(info)
-                                        });
-                                    }
+                                        DevicePath = path,
+                                        Tag = cacheKey,
+                                        FeatureId = featureId,
+                                        FeatureIndex = featureIndex,
+                                        DeviceIndex = deviceIndex,
+                                        FullName = deviceName,
+                                        DeviceName = DisplayNameOf(info)
+                                    });
                                     LogDebug("  √ 录入并记住位置 [" + DisplayNameOf(info) + "] 通道=" + deviceIndex + " 特征=0x" + featureId.ToString("X") + " (索引 0x" + featureIndex.ToString("X") + ")");
 
                                     if (deviceIndex == 0xFF)
@@ -1040,9 +1058,15 @@ namespace LogitechBatteryMonitor
 
                 // 1.4 HID++ 1.0 短报告端点 (outLen=7)：长报告 (0x11) 在此永远写失败，
                 //     老款优联鼠标的寄存器读写与错误应答只走这个端点，单独探测。
-                if (probeUsagePage == 0xFF00 && curOutReportLen == 7 && curInReportLen == 7)
+                if (probeUsagePage == 0xFF00 && curOutReportLen == HIDPP_SHORT_REPORT_LEN && curInReportLen == HIDPP_SHORT_REPORT_LEN)
                 {
-                    return ProbeHidpp10(handle, path, out featureId, out featureIndex, out deviceIndex, out deviceName);
+                    int h10 = ProbeHidpp10(handle, path, knownDeviceIndices, out featureId, out featureIndex, out deviceIndex, out deviceName);
+                    if (h10 == PROBE_SUCCESS)
+                    {
+                        return PROBE_SUCCESS;
+                    }
+                    // 未发现 HID++ 1.0 设备：继续走 HID++ 2.0 短报告路径，
+                    // 避免把仅支持短报告的 2.0 设备误判为永久跳过。
                 }
 
                 // 1.5 Centurion 端点优先：PRO X 2 等设备的电量走私有 Centurion 协议 (usagePage 0xFFA0,
@@ -1213,19 +1237,24 @@ namespace LogitechBatteryMonitor
 
         // 探测短报告端点上的 HID++ 1.0 设备：逐槽位 (1..6) 读电量寄存器 0x07，
         // 第一个正常应答的槽位即为目标设备。
-        private int ProbeHidpp10(IntPtr handle, string path, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
+        private int ProbeHidpp10(IntPtr handle, string path, HashSet<int> knownDeviceIndices, out int featureId, out int featureIndex, out int deviceIndex, out string deviceName)
         {
             featureId = 0;
             featureIndex = 0;
             deviceIndex = 0xFF;
             deviceName = "罗技设备";
             bool sawOfflineSlot = false;
+            int slotTimeout = (knownDeviceIndices != null && knownDeviceIndices.Count > 0) ? 400 : PROBE_TIMEOUT_MS;
 
             for (int slot = 1; slot <= 6; slot++)
             {
+                if (knownDeviceIndices != null && knownDeviceIndices.Contains(slot))
+                {
+                    continue; // 已缓存槽位，跳过
+                }
                 byte[] data;
                 int err;
-                int r = Hidpp10ReadRegister(handle, slot, HIDPP10_REG_BATTERY_STATUS, PROBE_TIMEOUT_MS, out data, out err);
+                int r = Hidpp10ReadRegister(handle, slot, HIDPP10_REG_BATTERY_STATUS, slotTimeout, out data, out err);
                 if (r == -1)
                 {
                     LogDebug("  HID++ 1.0 短报告写入失败 → 跳过该接口");
@@ -1233,6 +1262,11 @@ namespace LogitechBatteryMonitor
                 }
                 if (r == 1)
                 {
+                    if (SupportsHidpp20Protocol(handle, slot))
+                    {
+                        LogDebug("  HID++ 1.0 槽位 " + slot + " 同时支持 HID++ 2.0，交由 2.0 路径处理");
+                        continue;
+                    }
                     LogDebug("  HID++ 1.0 槽位 " + slot + " 电量寄存器 0x07 应答 " + BitConverter.ToString(data));
                     featureId = FEATURE_HIDPP10;
                     featureIndex = 1; // 哨兵：>0 以满足缓存录入条件
@@ -1252,8 +1286,18 @@ namespace LogitechBatteryMonitor
                 }
             }
 
-            // 有槽位只是暂时离线 (鼠标休眠/关机)：不缓存，下轮重探；否则本端点没有 HID++ 1.0 设备，永久跳过
+            // 有槽位只是暂时离线 (鼠标休眠/关机)：不缓存，下轮重探；否则本端点没有 HID++ 1.0 设备
             return sawOfflineSlot ? PROBE_NO_BATTERY : PROBE_SKIP;
+        }
+
+        // 判断短报告端点上的槽位是否支持 HID++ 2.0（Root.GetProtocolVersion 正常应答）。
+        // 2.0 设备即使也响应寄存器 0x07，也应交给 HID++ 2.0 路径读取，避免重复/低精度设备条目。
+        private bool SupportsHidpp20Protocol(IntPtr handle, int deviceIndex)
+        {
+            int rtt;
+            byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x01, PROBE_TIMEOUT_MS, true, out rtt);
+            return response != null && response.Length >= 4
+                && response[2] == 0x00 && (response[3] & 0xF0) == 0x10;
         }
 
         // 读取 HID++ 1.0 设备的名字：请求走短端点 (10 FF 83 B5 <0x40+slot-1>)，
@@ -1324,20 +1368,42 @@ namespace LogitechBatteryMonitor
             int r = Hidpp10ReadRegister(handle, dev.DeviceIndex, HIDPP10_REG_BATTERY_STATUS, 1500, out data, out err);
             if (r == -1) return false;
 
+            bool slotChanged = false;
             if (r != 1)
             {
-                // 记住的槽位没应答：设备可能换到了别的槽位，扫一遍其它槽位
+                // 记住的槽位没应答：设备可能换到了别的槽位，扫一遍其它未被占用的槽位
+                HashSet<int> claimedSlots = new HashSet<int>();
+                string baseTag = BaseTagFromProbeCacheKey(dev.Tag);
+                foreach (var kv in probeCache)
+                {
+                    if (kv.Value == null) continue;
+                    if (string.Equals(kv.Key, dev.Tag, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(BaseTagFromProbeCacheKey(kv.Key), baseTag, StringComparison.OrdinalIgnoreCase)) continue;
+                    claimedSlots.Add(kv.Value.DeviceIndex);
+                }
+
                 for (int slot = 1; slot <= 6 && r != 1; slot++)
                 {
-                    if (slot == dev.DeviceIndex) continue;
+                    if (slot == dev.DeviceIndex || claimedSlots.Contains(slot)) continue;
                     int e2;
                     byte[] d2;
                     if (Hidpp10ReadRegister(handle, slot, HIDPP10_REG_BATTERY_STATUS, 400, out d2, out e2) == 1)
                     {
                         dev.DeviceIndex = slot;
+                        slotChanged = true;
                         data = d2;
                         r = 1;
                     }
+                }
+            }
+
+            if (slotChanged)
+            {
+                ProbeInfo cached;
+                if (!string.IsNullOrEmpty(dev.Tag) && probeCache.TryGetValue(dev.Tag, out cached) && cached != null)
+                {
+                    cached.DeviceIndex = dev.DeviceIndex;
+                    SaveConfig();
                 }
             }
 
@@ -1355,9 +1421,9 @@ namespace LogitechBatteryMonitor
             dev.Voltage = 0;
             dev.RawDisconnected = false;
             dev.Soc = level >= 7 ? 90 : level >= 5 ? 50 : level >= 3 ? 20 : 5;
-            if (chg == 0x22) dev.Charge = ChargeState.Full;
-            else if (chg == 0x20 || chg == 0x21) dev.Charge = ChargeState.Charging;
-            else if (chg == 0x23 || chg == 0x24) dev.Charge = ChargeState.ChargingFault;
+            // 依据 Solaar HID++ 1.0 battery status 位定义：0x21=充电中，0x22=已充满，其余按放电
+            if ((chg & 0x22) == 0x22) dev.Charge = ChargeState.Full;
+            else if ((chg & 0x21) == 0x21) dev.Charge = ChargeState.Charging;
             else dev.Charge = ChargeState.Discharging;
             return true;
         }
@@ -1381,8 +1447,8 @@ namespace LogitechBatteryMonitor
                 // 区分“写失败”与“写成功但读超时”：rttMs<0 约定为写失败
                 return rttMs < 0 ? PROBE_WRITE_FAILED : PROBE_NO_RESPONSE;
             }
-                // 子设备请求会在 func 高 4 位之外带 software-id 低 4 位，因此这里只看 func 高位即可。
-                bool ok = (response[2] == 0x00 && (response[3] & 0xF0) == 0x10) || IsHidppErrorResponse(response);
+            // 子设备请求会在 func 高 4 位之外带 software-id 低 4 位，因此这里只看 func 高位即可。
+            bool ok = (response[2] == 0x00 && (response[3] & 0xF0) == 0x10) || IsHidppErrorResponse(response);
             return ok ? PROBE_CONNECTED : PROBE_NO_RESPONSE;
         }
 
@@ -1392,7 +1458,7 @@ namespace LogitechBatteryMonitor
             byte[] response = SendHidpp(handle, deviceIndex, 0x00, 0x00, PROBE_TIMEOUT_MS, true,
                 (byte)((featureId >> 8) & 0xFF), (byte)(featureId & 0xFF));
             if (response == null) return 0; // 超时或无响应
-                if (response[2] != 0x00 || (response[3] & 0xF0) != 0x00) return -1;
+            if (response[2] != 0x00 || (response[3] & 0xF0) != 0x00) return -1;
             int index = response[4];
             return index > 0 ? index : -1; // >0 表示支持，否则设备响应了但不支持该特征
         }
@@ -1618,7 +1684,12 @@ namespace LogitechBatteryMonitor
             }
 
             string icon = ChargeEmoji(dev.Charge);
-            string suffix = " " + dev.Soc + "%[" + icon + "]";
+            string suffix = " " + dev.Soc + "%";
+            if (showVoltage && dev.Voltage > 0)
+            {
+                suffix += "(" + dev.Voltage + "mV)";
+            }
+            suffix += "[" + icon + "]";
             int labelBudget = Math.Max(4, maxChars - suffix.Length);
             return CompactTrayLabel(dev.DeviceName, labelBudget) + suffix;
         }
@@ -2346,7 +2417,8 @@ namespace LogitechBatteryMonitor
                     sb.Append("      \"FeatureIndex\": ").Append(info.FeatureIndex).Append(",\r\n");
                     sb.Append("      \"DeviceIndex\": ").Append(info.DeviceIndex).Append(",\r\n");
                     sb.Append("      \"FullName\": \"").Append(JsonEscape(info.FullName)).Append("\",\r\n");
-                    sb.Append("      \"Alias\": \"").Append(JsonEscape(info.Alias)).Append("\"\r\n");
+                    sb.Append("      \"Alias\": \"").Append(JsonEscape(info.Alias)).Append("\",\r\n");
+                    sb.Append("      \"Ignored\": ").Append(info.Ignored ? "true" : "false").Append("\r\n");
                     sb.Append("    }");
                 }
                 sb.Append(n > 0 ? "\r\n  }\r\n" : "}\r\n");
@@ -2508,6 +2580,26 @@ namespace LogitechBatteryMonitor
                 changed = true;
             }
             return changed;
+        }
+
+        // 旧配置（PR #1 之前）的设备键只有 pid/mi/col，没有 node_ 实例后缀。
+        // 首次枚举到带 node_ 的路径时把唯一旧键迁移过来，避免休眠设备与别名因键变化而失效。
+        private void MigrateLegacyProbeCacheEntry(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return;
+            string legacyBase = StripNodeSuffix(tag);
+            if (string.Equals(legacyBase, tag, StringComparison.OrdinalIgnoreCase)) return;
+
+            ProbeInfo legacy;
+            if (!probeCache.TryGetValue(legacyBase, out legacy) || legacy == null) return;
+
+            string newKey = legacy.DeviceIndex == 0xFF
+                ? tag
+                : MakeProbeCacheKey(tag, legacy.DeviceIndex, false);
+            if (probeCache.ContainsKey(newKey)) return;
+
+            probeCache.Remove(legacyBase);
+            probeCache[newKey] = legacy;
         }
 
         private List<KeyValuePair<string, ProbeInfo>> GetProbeCacheEntriesForTag(string tag)
@@ -2696,6 +2788,7 @@ namespace LogitechBatteryMonitor
             return new ContextMenu(new MenuItem[] {
                 new MenuItem(L("menu_check_now"), OnForceCheck),
                 new MenuItem(L("menu_set_alias"), OnSetAlias),
+                new MenuItem(L("menu_ignore_devices"), OnSetIgnoreDevices),
                 thresholdMenuItem,
                 pollIntervalMenuItem,
                 showVoltageMenuItem,
@@ -2816,6 +2909,112 @@ namespace LogitechBatteryMonitor
                 SaveConfig();
                 ProcessNotificationsAndUI(); // 立即刷新托盘显示
             }));
+        }
+
+        private class IgnoreDeviceItem
+        {
+            public string Key;
+            public ProbeInfo Info;
+
+            public override string ToString()
+            {
+                string name = DisplayNameOf(Info);
+                if (!string.IsNullOrEmpty(Info.FullName) && !string.Equals(name, Info.FullName, StringComparison.OrdinalIgnoreCase))
+                {
+                    name += " (" + Info.FullName + ")";
+                }
+                return name;
+            }
+        }
+
+        private void OnSetIgnoreDevices(object sender, EventArgs e)
+        {
+            if (uiControl == null || !uiControl.IsHandleCreated) return;
+
+            uiControl.BeginInvoke(new Action(() =>
+            {
+                var items = new List<IgnoreDeviceItem>();
+                foreach (var kv in probeCache)
+                {
+                    if (kv.Value == null) continue;
+                    items.Add(new IgnoreDeviceItem() { Key = kv.Key, Info = kv.Value });
+                }
+                if (items.Count == 0)
+                {
+                    MessageBox.Show(L("ignore_none_body"), L("ignore_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                items.Sort((a, b) => string.Compare(a.ToString(), b.ToString(), StringComparison.OrdinalIgnoreCase));
+
+                if (!ShowIgnoreDevicesDialog(items, L("ignore_title"), L("ignore_prompt"), L("btn_ok"), L("btn_cancel")))
+                {
+                    return;
+                }
+
+                SaveConfig();
+                try
+                {
+                    PollBatteryStatus(); // 立即按新的忽略列表刷新托盘显示
+                }
+                catch (Exception ex)
+                {
+                    LogDebug("应用忽略设备设置时发生异常: " + ex.ToString());
+                }
+            }));
+        }
+
+        private static bool ShowIgnoreDevicesDialog(List<IgnoreDeviceItem> items, string title, string prompt, string okText, string cancelText)
+        {
+            Form form = new Form();
+            Label label = new Label();
+            CheckedListBox list = new CheckedListBox();
+            Button okButton = new Button();
+            Button cancelButton = new Button();
+
+            form.Text = title;
+            form.FormBorderStyle = FormBorderStyle.FixedDialog;
+            form.StartPosition = FormStartPosition.CenterScreen;
+            form.MinimizeBox = false;
+            form.MaximizeBox = false;
+            form.ClientSize = new Size(440, 320);
+
+            label.SetBounds(12, 12, 416, 36);
+            label.Text = prompt;
+            label.AutoSize = false;
+
+            list.SetBounds(12, 52, 416, 208);
+            list.CheckOnClick = true;
+            for (int i = 0; i < items.Count; i++)
+            {
+                list.Items.Add(items[i], items[i].Info.Ignored);
+            }
+
+            okButton.SetBounds(260, 272, 80, 26);
+            okButton.Text = okText;
+            okButton.DialogResult = DialogResult.OK;
+
+            cancelButton.SetBounds(348, 272, 80, 26);
+            cancelButton.Text = cancelText;
+            cancelButton.DialogResult = DialogResult.Cancel;
+
+            form.Controls.Add(label);
+            form.Controls.Add(list);
+            form.Controls.Add(okButton);
+            form.Controls.Add(cancelButton);
+            form.AcceptButton = okButton;
+            form.CancelButton = cancelButton;
+
+            DialogResult result = form.ShowDialog();
+            bool accepted = result == DialogResult.OK;
+            if (accepted)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    items[i].Info.Ignored = list.GetItemChecked(i);
+                }
+            }
+            form.Dispose();
+            return accepted;
         }
 
         // 轻量级输入对话框 (WinForms 无内置 InputBox，手搓一个)。

@@ -26,6 +26,7 @@ Newer headsets that don't speak HID++ (e.g. the **G PRO X 2 LIGHTSPEED**) are su
 - **Launch on startup** *(opt-in, off by default)* — toggle from the tray menu to start with Windows. Uses the per-user registry Run key (no admin rights), and self-heals the path if the executable is moved.
 - **Bilingual UI** — English / 中文, follows the system locale by default and can be switched at runtime.
 - **Aliases** — give any device a custom display name.
+- **Ignore devices** — hide selected devices from the tray battery list (even when one is the only device detected). Ignored devices stay remembered in `config.json`, so you can unhide them later from **Ignore Devices...**.
 - **Battery history log** *(opt-in, off by default)* — when enabled, every poll appends a row to `battery_history.csv` (timestamp, name, percent, voltage, charging state) so you can track usage and battery curves over time. Open it in Excel.
 
 ## Requirements
@@ -99,7 +100,8 @@ Settings live in `config.json` next to the executable. It is created automatical
       "FeatureIndex": 6,
       "DeviceIndex": 1,
       "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
-      "Alias": "G903"
+      "Alias": "G903",
+      "Ignored": false
     }
   }
 }
@@ -114,9 +116,9 @@ Settings live in `config.json` next to the executable. It is created automatical
 | `pollIntervalSec` | Battery poll interval, integer 5–3600 (seconds). |
 | `language` | `en` or `zh`. Defaults to the system locale if absent. |
 | `voltageTable` | 100 voltage thresholds (mV) in descending order. Overrides the default voltage→percentage lookup table. See [Voltage Mapping Table](#voltage-mapping-table). |
-| `devices` | Remembered device locations (port/channel/feature) and per-device aliases. Written automatically. |
+| `devices` | Remembered device locations (port/channel/feature), per-device aliases, and `Ignored` flags. Written automatically. |
 
-The `devices` keys are short interface tags like `pid_c539 mi_02 col02`:
+The `devices` keys are device cache keys: a short interface tag like `pid_c539 mi_02 col02 node_...` (the `node_` suffix distinguishes identical models on different ports; receiver child devices add ` dev_<channel>`):
 - `pid_xxxx` — the USB Product ID (the receiver, for wireless devices).
 - `mi_xx` — the USB interface number (the vendor/HID++ interface).
 - `colxx` — the HID top-level collection number (the actual control endpoint).
@@ -244,6 +246,7 @@ This project is a derivative work of [g-web](https://github.com/yume-chan/g-web)
 - **电量历史记录** —— 可选开关（默认关闭）。开启后每次轮询把各设备的时间、电量%、电压、充放电状态追加到 `battery_history.csv`，便于长期统计使用与续航。
 - **双语界面** —— 中文 / English，默认跟随系统区域，可在运行时切换。
 - **别名** —— 给任意设备起一个自定义显示名。
+- **忽略设备** —— 可从托盘电量列表中隐藏选定设备（即使它是当前唯一检测到的设备）；被忽略的设备仍保留在 `config.json` 中，之后可通过菜单里的**忽略设备...**重新显示。
 
 ## 运行要求
 
@@ -259,6 +262,7 @@ This project is a derivative work of [g-web](https://github.com/yume-chan/g-web)
 | Logitech G933 | 无线耳机 | HID++ `0x1F20`（电压型） |
 | Logitech G903 LIGHTSPEED | 无线鼠标 | HID++ `0x1001`（电压型） |
 | Logitech G PRO X 2 LIGHTSPEED | 无线耳机 | Centurion（厂商私有，仅百分比） |
+| Performance MX | 无线鼠标 | HID++ 1.0（寄存器 `0x07`，四档电量） |
 
 欢迎反馈你测试过的设备，以扩充此列表。
 
@@ -308,7 +312,8 @@ git push origin v1.5.1
       "FeatureIndex": 6,
       "DeviceIndex": 1,
       "FullName": "G903 LIGHTSPEED Wireless Gaming Mouse w/ HERO",
-      "Alias": "G903"
+      "Alias": "G903",
+      "Ignored": false
     }
   }
 }
@@ -323,9 +328,9 @@ git push origin v1.5.1
 | `pollIntervalSec` | 电量轮询间隔，整数 5–3600（秒）。 |
 | `language` | `zh` 或 `en`。缺省时跟随系统区域。 |
 | `voltageTable` | 100 个电压阈值（mV，降序），覆盖默认的电压→百分比映射表。详见[电压映射表](#电压映射表)。 |
-| `devices` | 记住的设备位置（端口/通道/特征）与各设备别名，自动写入。 |
+| `devices` | 记住的设备位置（端口/通道/特征）、每台设备的别名与 `Ignored` 忽略标记。自动写入。 |
 
-`devices` 的键是简短的接口标识，如 `pid_c539 mi_02 col02`：
+`devices` 的键是设备缓存键：简短接口标识如 `pid_c539 mi_02 col02 node_...`（`node_` 后缀区分不同端口上的同型号设备；接收器子设备再追加 ` dev_<通道>`）：
 - `pid_xxxx` —— USB 产品 ID（无线设备指的是接收器）。
 - `mi_xx` —— USB 接口号（厂商私有 / HID++ 接口）。
 - `colxx` —— HID 顶层集合号（真正的控制端点）。
