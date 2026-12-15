@@ -187,6 +187,12 @@ The **G PRO X 2 LIGHTSPEED** support — Logitech's vendor-specific *Centurion* 
 
 ## Changelog
 
+### v1.6.0 — 2026-12-15
+- **G502 X PLUS / LIGHTSPEED receiver support** — HID++ short-report endpoints and receiver child-slot discovery; per-device node IDs keep identical models on different ports separate, and legacy probe-cache keys migrate automatically.
+- **HID++ 1.0 battery support** — older Unifying mice (e.g. Performance MX) read battery from register `0x07` (four-level estimate), with device-name lookup and charging status.
+- **Ignore devices** — hide selected devices from the tray battery list (even when one is the only device detected) via **Ignore Devices...**; state persists in `config.json` (`Ignored`) and can be restored anytime.
+- Merged PR #1 and PR #4, with fixes for battery-history CSV state tokens, tooltip voltage, receiver multi-child probing, short-report/2.0 detection fallback, and probe-cache migration.
+
 ### v1.5.1 — 2026-07-03
 - **Custom voltage table notification** — a balloon pops once when a custom `voltageTable` from `config.json` is loaded, so you know your override is active.
 - Fixed JSON formatting bug in `voltageTable` output (missing commas between rows).
@@ -400,6 +406,12 @@ timestamp,name,percent,voltage_mV,status
 **G PRO X 2 LIGHTSPEED** 的支持——罗技私有的 *Centurion* 协议（电量请求/响应帧格式、报告 ID `0x51`）——复刻自开源项目 **[HeadsetControl](https://github.com/Sapd/HeadsetControl)**（GPL-2.0）。感谢 HeadsetControl。
 
 ## 更新日志
+
+### v1.6.0 — 2026-12-15
+- **G502 X PLUS / LIGHTSPEED 接收器支持** —— 支持 HID++ 短报告端点与接收器子设备槽位探测；设备缓存加入按实例区分的 `node_` 标识，不同端口上的同型号设备不再冲突，旧配置键自动迁移。
+- **HID++ 1.0 电量支持** —— 老款优联鼠标（如 Performance MX）通过寄存器 `0x07` 读取四档电量估算，并支持型号名查询与充电状态识别。
+- **忽略设备** —— 通过托盘菜单的**忽略设备...**从电量列表中隐藏选定设备（即使它是唯一检测到的设备）；忽略状态保存在 `config.json` 的 `Ignored` 字段中，可随时恢复显示。
+- 合并 PR #1 与 PR #4，并修复电量历史 CSV 状态标记、托盘提示电压显示、接收器多子设备探测、短报告与 HID++ 2.0 探测回退以及旧缓存键迁移等问题。
 
 ### v1.5.1 — 2026-07-03
 - **自定义电压表通知** —— 加载 `config.json` 中的自定义 `voltageTable` 时弹一次气泡提示，让你知道自定义设置已生效。

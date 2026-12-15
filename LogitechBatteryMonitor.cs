@@ -15,7 +15,7 @@ using System.Reflection;
 [assembly: AssemblyDescription("Lightweight system-tray battery monitor for wireless Logitech devices")]
 [assembly: AssemblyCompany("LogitechBatteryMonitor contributors")]
 [assembly: AssemblyCopyright("Copyright (C) 2026, GPL-2.0")]
-[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace LogitechBatteryMonitor
 {
